@@ -338,10 +338,34 @@ def _is_protected_row(
     return False
 
 
+_LOG_MAX_BYTES = 10 * 1024 * 1024
+_LOG_BACKUP_COUNT = 5
+
+
+def _rotate_log_if_needed(log_path: Path, max_bytes: int = _LOG_MAX_BYTES, backups: int = _LOG_BACKUP_COUNT) -> None:
+    try:
+        if not log_path.exists() or log_path.stat().st_size < max_bytes:
+            return
+    except OSError:
+        return
+    for idx in range(backups, 0, -1):
+        src = log_path.with_name(f"{log_path.name}.{idx}")
+        dst = log_path.with_name(f"{log_path.name}.{idx + 1}")
+        if idx == backups:
+            src.unlink(missing_ok=True)
+        elif src.exists():
+            src.replace(dst)
+    try:
+        log_path.replace(log_path.with_name(f"{log_path.name}.1"))
+    except OSError:
+        pass
+
+
 def _append_jsonl(log_path: Path, events: list[dict[str, Any]]) -> None:
     if not events:
         return
     log_path.parent.mkdir(parents=True, exist_ok=True)
+    _rotate_log_if_needed(log_path)
     with log_path.open("a", encoding="utf-8") as fh:
         for ev in events:
             fh.write(json.dumps(ev, ensure_ascii=False, separators=(",", ":")) + "\n")
