@@ -8,6 +8,7 @@ from pathlib import Path
 
 import httpx
 
+from app.config import resolve_media_proxy_url
 from app.logging_setup import get_logger
 from app.net_safety import guarded_sync_client_kwargs
 from app.pipelines.browser_cookies import cookie_header, netscape_cookies_for_host
@@ -192,6 +193,7 @@ def download_instagram_public(
     dest_dir: Path,
     *,
     cookies_file: str = "",
+    proxy: str | None = None,
 ) -> MediaBundle:
     """Download a public Reel/Post (video and/or photo carousel)."""
     dest_dir.mkdir(parents=True, exist_ok=True)
@@ -200,8 +202,17 @@ def download_instagram_public(
     duration = 0.0
     assets: list[tuple[str, str]] = []
     headers, jar = _apply_cookies(_headers(), cookies_file)
+    proxy_url = resolve_media_proxy_url() if proxy is None else proxy.strip()
 
-    with httpx.Client(**guarded_sync_client_kwargs(follow_redirects=True, timeout=45.0, headers=headers, cookies=jar)) as client:
+    with httpx.Client(
+        **guarded_sync_client_kwargs(
+            follow_redirects=True,
+            timeout=45.0,
+            headers=headers,
+            cookies=jar,
+            **({"proxy": proxy_url} if proxy_url else {}),
+        )
+    ) as client:
         pages = [url]
         if shortcode != "media":
             pages.append(f"https://www.instagram.com/p/{shortcode}/embed/captioned/")

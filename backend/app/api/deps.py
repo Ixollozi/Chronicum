@@ -57,7 +57,11 @@ async def require_auth(
     admin_token = (settings.web_api_token or "").strip()
     admin_placeholder = admin_token in _PLACEHOLDER_TOKENS
     google_on = settings.google_oauth_ready
-    admin_allowed = (not google_on) or settings.allow_admin_token
+    admin_allowed = (
+        bool(settings.allow_admin_token)
+        if settings.is_production
+        else ((not google_on) or settings.allow_admin_token)
+    )
 
     if not google_on and not settings.allow_placeholder_secrets:
         if admin_placeholder:

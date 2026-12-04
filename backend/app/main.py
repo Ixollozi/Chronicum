@@ -38,10 +38,18 @@ async def lifespan(_app: FastAPI):
             note="Local loopback/LAN requests can auto-sign in as owner via /api/auth/dev-login",
         )
     backup_task = None
+    sqlite_lock = None
     if current.is_lite:
         from app.db import init_lite_db
-        from app.services.backup import start_auto_backup_task
+        from app.services.backup import resolve_sqlite_db_path, start_auto_backup_task
         from app.services.queue import recover_lite_queue, start_lite_watchdog
+
+        if current.is_production and current.is_sqlite:
+            db_path = resolve_sqlite_db_path(current.database_url)
+            if db_path is not None:
+                from app.services.sqlite_lock import acquire_sqlite_process_lock
+
+                sqlite_lock = acquire_sqlite_process_lock(db_path)
 
         await init_lite_db()
         try:
@@ -79,9 +87,11 @@ async def lifespan(_app: FastAPI):
             from app.services.queue import shutdown_lite_queue
 
             await shutdown_lite_queue()
+        if sqlite_lock is not None:
+            sqlite_lock.release()
 
 
-_docs = bool(settings.api_docs_enabled)
+_docs = bool(settings.api_docs_enabled and not settings.is_production)
 app = FastAPI(
     title="Chronicum",
     version="0.3.0",
@@ -120,7 +130,23 @@ async def _unhandled_error(request: Request, exc: Exception) -> JSONResponse:
     )
 
 
-# Starlette runs the last-added middleware first: CORS -> headers -> access log -> limits.
+class _McpPathNormalizeMiddleware:
+    """Serve /mcp without Starlette's 307 trailing-slash Mount redirect."""
+
+    def __init__(self, asgi_app):
+        self.asgi_app = asgi_app
+
+    async def __call__(self, scope, receive, send):
+        if _mcp_asgi is not None and scope.get("type") == "http" and scope.get("path") == "/mcp":
+            scope = dict(scope)
+            scope["path"] = "/mcp/"
+            raw_path = scope.get("raw_path")
+            if isinstance(raw_path, bytes) and raw_path == b"/mcp":
+                scope["raw_path"] = b"/mcp/"
+        await self.asgi_app(scope, receive, send)
+
+
+# Starlette runs the last-added middleware first: MCP path norm -> CORS -> headers -> access log -> limits.
 app.add_middleware(RequestBodyLimitMiddleware)
 app.add_middleware(RateLimitMiddleware)
 app.add_middleware(AccessLogMiddleware)
@@ -134,6 +160,7 @@ app.add_middleware(
     expose_headers=["X-Request-Id", "Retry-After"],
     max_age=600,
 )
+app.add_middleware(_McpPathNormalizeMiddleware)
 app.include_router(auth_router)
 app.include_router(api_router)
 if _mcp_asgi is not None:

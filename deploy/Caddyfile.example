@@ -1,0 +1,71 @@
+# Chronicum production Caddyfile (Caddy 2, automatic HTTPS via Let's Encrypt).
+# Install to /etc/caddy/Caddyfile, replace the domain, then: sudo systemctl reload caddy
+# DNS A record for the domain must point to this VPS and ports 80/443 must be open.
+#
+# Routing:
+#   /api/*, /health, /mcp*  -> 127.0.0.1:8010 (FastAPI, SSE / Streamable HTTP, no buffering)
+#   everything else         -> 127.0.0.1:3000 (Next.js)
+# Do not put Cloudflare proxy in front of this host: 100 MB body cap and 100 s idle timeout.
+
+chronicum.example.com {
+	request_body {
+		max_size 210MB
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+		-Server
+	}
+
+	log {
+		output file /var/log/caddy/chronicum.access.log {
+			roll_size 50MiB
+			roll_keep 5
+		}
+		format json
+	}
+
+	@mcp_noslash path /mcp
+
+	handle /mcp* {
+		rewrite @mcp_noslash /mcp/
+		reverse_proxy 127.0.0.1:8010 {
+			flush_interval -1
+			header_up X-Forwarded-For {remote_host}
+			transport http {
+				response_header_timeout 1h
+				read_timeout 1h
+				write_timeout 1h
+			}
+		}
+	}
+
+	handle /api/* {
+		reverse_proxy 127.0.0.1:8010 {
+			flush_interval -1
+			header_up X-Forwarded-For {remote_host}
+			transport http {
+				response_header_timeout 20m
+				read_timeout 20m
+				write_timeout 20m
+			}
+		}
+	}
+
+	handle /health {
+		reverse_proxy 127.0.0.1:8010 {
+			header_up X-Forwarded-For {remote_host}
+		}
+	}
+
+	handle {
+		encode zstd gzip
+		reverse_proxy 127.0.0.1:3000 {
+			header_up X-Forwarded-For {remote_host}
+		}
+	}
+}

@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 import re
 
-from app.config import get_settings
+from app.config import get_settings, resolve_media_proxy_url
 from app.logging_setup import get_logger
 from app.net_safety import guarded_sync_client_kwargs
 from app.pipelines.media_bundle import MediaBundle
@@ -225,6 +225,7 @@ def _fetch_youtube_captions_sync(
     *,
     cookies: str = "",
     cookies_from_browser: str = "",
+    proxy: str = "",
     languages: tuple[str, ...] = ("ru", "en"),
     min_chars: int = 80,
 ) -> YouTubeCaptions | None:
@@ -246,6 +247,8 @@ def _fetch_youtube_captions_sync(
         opts["cookiefile"] = cookies
     elif cookies_from_browser:
         opts["cookiesfrombrowser"] = (cookies_from_browser,)
+    if proxy:
+        opts["proxy"] = proxy
 
     try:
         _path, info = _ytdlp_run(url, opts, download=False)
@@ -264,7 +267,13 @@ def _fetch_youtube_captions_sync(
     description = (info.get("description") or "")[:2000]
     headers = {"User-Agent": opts["http_headers"]["User-Agent"]}
 
-    with httpx.Client(**guarded_sync_client_kwargs(follow_redirects=True, timeout=20.0, headers=headers)) as client:
+    client_kwargs = guarded_sync_client_kwargs(
+        follow_redirects=True,
+        timeout=20.0,
+        headers=headers,
+        **({"proxy": proxy} if proxy else {}),
+    )
+    with httpx.Client(**client_kwargs) as client:
         for lang, is_auto, track in candidates:
             try:
                 resp = client.get(track["url"])
@@ -306,11 +315,13 @@ async def fetch_youtube_captions(
 
     cookies = resolve_cookies_file(settings)
     cookies_browser = getattr(settings, "media_cookies_from_browser", "") or ""
+    proxy = resolve_media_proxy_url(settings)
     return await asyncio.to_thread(
         _fetch_youtube_captions_sync,
         url,
         cookies=cookies,
         cookies_from_browser=cookies_browser,
+        proxy=proxy,
         languages=languages,
         min_chars=min_chars,
     )
@@ -402,6 +413,7 @@ def _ytdlp_opts(
     *,
     cookies: str = "",
     cookies_from_browser: str = "",
+    proxy: str = "",
     ignoreerrors: bool = False,
 ) -> dict:
     ff_loc = _ffmpeg_location()
@@ -432,6 +444,8 @@ def _ytdlp_opts(
         opts["cookiefile"] = cookies
     elif cookies_from_browser:
         opts["cookiesfrombrowser"] = (cookies_from_browser,)
+    if proxy:
+        opts["proxy"] = proxy
     try:
         from yt_dlp.networking.impersonate import ImpersonateTarget
 
@@ -473,8 +487,15 @@ def _ytdlp_run(url: str, opts: dict, *, download: bool = True):
         return run(fallback)
 
 
-def _ytdlp_download(url: str, out_dir: Path, *, cookies: str = "", cookies_from_browser: str = "") -> tuple[str, str, float]:
-    opts = _ytdlp_opts(out_dir, cookies=cookies, cookies_from_browser=cookies_from_browser)
+def _ytdlp_download(
+    url: str,
+    out_dir: Path,
+    *,
+    cookies: str = "",
+    cookies_from_browser: str = "",
+    proxy: str = "",
+) -> tuple[str, str, float]:
+    opts = _ytdlp_opts(out_dir, cookies=cookies, cookies_from_browser=cookies_from_browser, proxy=proxy)
     path, info = _ytdlp_run(url, opts)
     if not info:
         raise RuntimeError("yt-dlp не вернул метаданные")
@@ -504,12 +525,14 @@ def _ytdlp_bundle(
     *,
     cookies: str = "",
     cookies_from_browser: str = "",
+    proxy: str = "",
 ) -> MediaBundle:
     try:
         opts = _ytdlp_opts(
             out_dir,
             cookies=cookies,
             cookies_from_browser=cookies_from_browser,
+            proxy=proxy,
             ignoreerrors=True,
         )
         path, info = _ytdlp_run(url, opts)
@@ -520,6 +543,7 @@ def _ytdlp_bundle(
                 out_dir,
                 cookies=cookies,
                 cookies_from_browser="",
+                proxy=proxy,
                 ignoreerrors=True,
             )
             path, info = _ytdlp_run(url, opts)
@@ -537,7 +561,7 @@ def _ytdlp_bundle(
             if not entry:
                 continue
             try:
-                kind, dest = _materialize_entry(entry, out_dir, i)
+                kind, dest = _materialize_entry(entry, out_dir, i, proxy=proxy)
             except Exception as exc:
                 log.warning("carousel_slide_failed", index=i, error=str(exc)[:200])
                 continue
@@ -568,7 +592,7 @@ def _ytdlp_bundle(
     return MediaBundle(title=title, duration=duration, video_paths=[path], caption=caption)
 
 
-def _materialize_entry(entry: dict, out_dir: Path, index: int) -> tuple[str, str]:
+def _materialize_entry(entry: dict, out_dir: Path, index: int, *, proxy: str = "") -> tuple[str, str]:
     import httpx
 
     formats = entry.get("formats") or []
@@ -599,7 +623,13 @@ def _materialize_entry(entry: dict, out_dir: Path, index: int) -> tuple[str, str
         raise RuntimeError(f"Нет файла для слайда {index}")
     dest = out_dir / f"slide_{index}.jpg"
     headers = {"User-Agent": "Mozilla/5.0", "Referer": "https://www.instagram.com/"}
-    with httpx.Client(**guarded_sync_client_kwargs(follow_redirects=True, timeout=45.0, headers=headers)) as client:
+    client_kwargs = guarded_sync_client_kwargs(
+        follow_redirects=True,
+        timeout=45.0,
+        headers=headers,
+        **({"proxy": proxy} if proxy else {}),
+    )
+    with httpx.Client(**client_kwargs) as client:
         r = client.get(url)
         r.raise_for_status()
         dest.write_bytes(r.content)
@@ -626,24 +656,26 @@ def _merge_paths(bundle: MediaBundle, extra: MediaBundle) -> MediaBundle:
     return bundle
 
 
-def _merge_tiktok_images(bundle: MediaBundle, url: str, out_dir: Path, cookies: str) -> MediaBundle:
+def _merge_tiktok_images(bundle: MediaBundle, url: str, out_dir: Path, cookies: str, *, proxy: str = "") -> MediaBundle:
     from app.pipelines.tiktok import download_tiktok_images
 
     try:
-        photos = download_tiktok_images(url, out_dir, cookies_file=cookies)
+        kw = {"proxy": proxy} if proxy else {}
+        photos = download_tiktok_images(url, out_dir, cookies_file=cookies, **kw)
     except Exception as exc:
         log.warning("tiktok_images_failed", error=str(exc)[:200])
         return bundle
     return _merge_paths(bundle, photos)
 
 
-def _merge_instagram_carousel(bundle: MediaBundle, url: str, out_dir: Path, cookies: str) -> MediaBundle:
+def _merge_instagram_carousel(bundle: MediaBundle, url: str, out_dir: Path, cookies: str, *, proxy: str = "") -> MediaBundle:
     from app.pipelines.instagram import download_instagram_public
 
     if len(bundle.image_paths) >= 2:
         return bundle
     try:
-        extra = download_instagram_public(url, out_dir, cookies_file=cookies)
+        kw = {"proxy": proxy} if proxy else {}
+        extra = download_instagram_public(url, out_dir, cookies_file=cookies, **kw)
     except Exception as exc:
         log.warning("instagram_carousel_merge_failed", error=str(exc)[:200])
         return bundle
@@ -660,6 +692,8 @@ async def download_media_bundle(url: str, *, label: str = "media") -> MediaBundl
 
     cookies = resolve_cookies_file(settings)
     cookies_browser = getattr(settings, "media_cookies_from_browser", "") or ""
+    proxy = resolve_media_proxy_url(settings)
+    proxy_kw = {"proxy": proxy} if proxy else {}
     is_ig = "instagram.com" in url.lower() or "instagr.am" in url.lower()
     is_tt = "tiktok.com" in url.lower()
     ytdlp_url = url
@@ -677,7 +711,7 @@ async def download_media_bundle(url: str, *, label: str = "media") -> MediaBundl
             from app.pipelines.tiktok import download_tiktok_images
 
             try:
-                photos = download_tiktok_images(url, out_dir, cookies_file=cookies)
+                photos = download_tiktok_images(url, out_dir, cookies_file=cookies, **proxy_kw)
                 if photos.image_paths:
                     return photos
             except Exception as exc:
@@ -689,9 +723,10 @@ async def download_media_bundle(url: str, *, label: str = "media") -> MediaBundl
                 out_dir,
                 cookies=cookies,
                 cookies_from_browser=cookies_browser,
+                **proxy_kw,
             )
             if is_ig:
-                bundle = _merge_instagram_carousel(bundle, url, out_dir, cookies)
+                bundle = _merge_instagram_carousel(bundle, url, out_dir, cookies, **proxy_kw)
             if is_tt:
                 # If yt-dlp returned audio-only (.mp3/.m4a) for a slideshow post, fetch slides
                 # and drop audio-only paths from video_paths so frame extraction never hangs.
@@ -702,14 +737,14 @@ async def download_media_bundle(url: str, *, label: str = "media") -> MediaBundl
                     log.info("tiktok_audio_only_fetching_photos", url=url[:120])
                     if only_audio:
                         bundle.video_paths = []
-                    bundle = _merge_tiktok_images(bundle, url, out_dir, cookies)
+                    bundle = _merge_tiktok_images(bundle, url, out_dir, cookies, **proxy_kw)
                 elif bundle.video_paths and _sync_probe_has_audio(bundle.video_paths[0]) is False:
                     # yt-dlp sometimes grabs a video-only HEVC stream on TikTok; try TikWM muxed MP4
                     from app.pipelines.tiktok import download_tiktok_tikwm
 
                     log.warning("tiktok_video_missing_audio_trying_tikwm", url=url[:120])
                     try:
-                        alt = download_tiktok_tikwm(url, out_dir, want_video=True)
+                        alt = download_tiktok_tikwm(url, out_dir, want_video=True, **proxy_kw)
                         if alt.image_paths:
                             alt.caption = alt.caption or bundle.caption
                             return alt
@@ -736,7 +771,7 @@ async def download_media_bundle(url: str, *, label: str = "media") -> MediaBundl
 
                 try:
                     log.info("instagram_public_fallback", url=url[:120])
-                    return download_instagram_public(url, out_dir, cookies_file=cookies)
+                    return download_instagram_public(url, out_dir, cookies_file=cookies, **proxy_kw)
                 except Exception as e2:
                     log.exception("instagram_fallback_failed", error=str(e2)[:300])
                     hint = (
@@ -757,13 +792,13 @@ async def download_media_bundle(url: str, *, label: str = "media") -> MediaBundl
 
                 tikwm_err = None
                 try:
-                    return download_tiktok_tikwm(url, out_dir, want_video=not is_tt_photo)
+                    return download_tiktok_tikwm(url, out_dir, want_video=not is_tt_photo, **proxy_kw)
                 except Exception as e_tw:
                     tikwm_err = e_tw
                     log.warning("tiktok_tikwm_fallback_failed", error=str(e_tw)[:200])
                 if is_tt_photo:
                     try:
-                        return download_tiktok_images(url, out_dir, cookies_file=cookies)
+                        return download_tiktok_images(url, out_dir, cookies_file=cookies, **proxy_kw)
                     except Exception as e2:
                         tikwm_err = e2
                 raise RuntimeError(

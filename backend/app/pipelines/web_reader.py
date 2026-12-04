@@ -389,6 +389,7 @@ def _fetch_with_curl_cffi_sync(
     max_bytes: int = 5 * 1024 * 1024,
     validate_redirect_url: Any = None,
     max_redirects: int = 5,
+    proxy: str | None = None,
 ) -> WebExtractResult | None:
     """Browser TLS-fingerprint fetch via curl_cffi for sites that reject Python httpx/Jina."""
     try:
@@ -398,8 +399,10 @@ def _fetch_with_curl_cffi_sync(
 
     from urllib.parse import urljoin
 
+    from app.config import resolve_media_proxy_url
     from app.net_safety import UnsafeURLError, validate_public_http_url_sync
 
+    proxy_url = resolve_media_proxy_url() if proxy is None else proxy.strip()
     if validate_redirect_url is None:
         validate_redirect_url = validate_public_http_url_sync
     current = url
@@ -419,6 +422,7 @@ def _fetch_with_curl_cffi_sync(
                     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
                     "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
                 },
+                **({"proxy": proxy_url} if proxy_url else {}),
             )
             if resp.status_code in {301, 302, 303, 307, 308}:
                 loc = resp.headers.get("location")

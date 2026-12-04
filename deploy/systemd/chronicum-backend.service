@@ -1,0 +1,31 @@
+[Unit]
+Description=Chronicum backend (FastAPI, Lite mode, single process)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=chronicum
+Group=chronicum
+WorkingDirectory=/opt/chronicum/backend
+EnvironmentFile=/opt/chronicum/backend/.env
+Environment=PYTHONUNBUFFERED=1
+Environment=XDG_CACHE_HOME=/opt/chronicum/data/cache
+
+# SQLite + in-process queue: exactly one process may run. flock -n aborts a second
+# start instead of letting two writers share the DB; --workers 1 is mandatory.
+RuntimeDirectory=chronicum
+ExecStart=/usr/bin/flock -n /run/chronicum/backend.lock /opt/chronicum/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8010 --workers 1 --timeout-graceful-shutdown 25
+
+Restart=always
+RestartSec=3
+TimeoutStopSec=30
+KillSignal=SIGTERM
+LimitNOFILE=65536
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target
