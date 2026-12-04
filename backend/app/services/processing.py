@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import difflib
 import re
+import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -32,6 +34,693 @@ from app.services.resources import (
 
 log = get_logger(__name__)
 
+# ---------------------------------------------------------------------------
+# Post-LLM validation: tools, tags, and summary (zero extra LLM calls)
+# ---------------------------------------------------------------------------
+
+_WORD_SEQ_RE = re.compile(r"[A-Za-zА-Яа-яЁё0-9][A-Za-zА-Яа-яЁё0-9._+#-]*")
+_PAREN_NOTE_RE = re.compile(r"\s*\([^)]{2,60}\)\s*$")
+_FKEY_RE = re.compile(r"^F\d{1,2}$", re.I)
+
+_ALLOWED_TECH_SHORT = frozenset({
+    "ai", "js", "ts", "os", "ui", "ux", "db", "3d", "2d", "vr", "ar", "ml", "dl",
+    "vs", "ci", "cd", "qa", "pr", "io", "go", "c#", "c+", "v2", "v3", "r1", "o1",
+    "o3", "s3", "tv", "hd", "4k", "8k", "pm", "hr", "bi", "tg", "vk", "yt", "ig",
+    "r", "c", "uv", "jq", "gh", "pg",
+})
+
+_TECH_PRODUCT_WORDS = frozenset({
+    "ai", "code", "studio", "pro", "labs", "bot", "app", "cloud", "flow", "search",
+    "reach", "effects", "premiere", "motion", "fonts", "drive", "maps", "docs",
+    "sheets", "forms", "analytics", "console", "lens", "pinpoint", "browser",
+    "server", "engine", "editor", "maker", "builder", "kit", "hub", "desk", "base",
+    "craft", "notes", "mail", "chat", "meet", "pay", "shop", "store", "video",
+    "audio", "voice", "image", "photo", "design", "style", "ui", "ux", "cli",
+    "api", "sdk", "mcp", "rag", "llm", "gpt", "sql", "git", "web", "net", "dev",
+    "ops", "os", "db", "js", "ts", "py", "script", "graph", "space", "works",
+    "forge", "wave", "core", "max", "plus", "ultra", "mini", "flash", "opus",
+    "sonnet", "haiku", "astra", "omni", "tube", "gram", "book", "tok", "ads",
+    "cloud", "agent", "agents", "skill", "skills", "claude", "gemini", "cursor",
+    "github", "google", "adobe", "apple", "meta", "microsoft", "amazon", "openai",
+    "anthropic", "python", "react", "next", "node", "docker", "linux", "blender",
+    "godot", "figma", "canva", "capcut", "telegram", "notion", "obsidian",
+})
+
+_UI_CHROME_TOOL_RE = re.compile(
+    r"\b(?:disclosure|notification|cookie\s+settings?|functional\s+cookies?|"
+    r"additional\s+information|bookmarks?\s+develop|export\s+chat|enable\s+features|"
+    r"forward\s+copy|privacy\s+policy|terms\s+of\s+service|manage\s+cookies|"
+    r"customize\s+(?:ideas\s+)?design|settings?\s+manage|examples?\s+explore|"
+    r"experience\s+starts|control\s+history|footer\s+apply|changelog\s+library)\b",
+    re.I,
+)
+
+_JOB_TITLE_TOOL_RE = re.compile(
+    r"^(?:(?:senior|junior|lead|head\s+of|vp|chief|application|software|firmware|"
+    r"embedded|marketing|sales|growth|product|content|crypto|angel|business|account)\s+)*"
+    r"(?:lead|founder|co-?founder|ceo|cto|cmo|cfo|manager|engineer|developer|"
+    r"designer|creator|investor|analyst|architect|executive|director|recruiter|specialist)$",
+    re.I,
+)
+
+_ROLE_PREFIX_RE = re.compile(
+    r"^(?:(?:growth|founder|co-?founder|vp(?:\s+sales)?|head(?:\s+of\s+\w+)?|"
+    r"ceo|cto|cmo|lead|senior|junior|marketing|sales|author|автор|тгк|канал)\s+)+",
+    re.I,
+)
+
+_KNOWN_ASR_GARBAGE_TOOLS = frozenset({
+    "eleven laps", "sed cl", "clod", "synx ai", "claug", "clauf", "clude",
+    "al agen", "auqio edtl", "contont croator", "code revigwer", "angal imvestor",
+    "angel imvestor", "digial learing", "acedurned ui", "be3 meha", "bk ro",
+    "ei pt", "ei va", "ae ps",
+})
+
+_ALLOWED_ALNUM_TOKEN_RE = re.compile(
+    r"^(?:"
+    r"gpt-?\d+[a-z]?|llama-?\d+(?:\.\d+)?|qwen-?\d+(?:\.\d+)?|"
+    r"html5|css3|web3|2d|3d|4k|8k|n8n|k8s|i18n|l10n|oauth2|http[23]|h26[45]|"
+    r"ec2|s3|v\d+(?:\.\d+)?|r1|o[134](?:-mini)?|es\d{1,4}|mp[34]|b2[bc]|"
+    r"m[1-4](?:\s*(?:pro|max|ultra))?|ios\d*|sqlite3|pg\d+|c\d+|"
+    r"\d+(?:\.\d+){0,2}[+k]?|1080p|720p|9:16"
+    r")$",
+    re.I,
+)
+
+_COMMON_FIRST_NAMES = frozenset({
+    # Common Western / international first names
+    "sarah", "sara", "marcus", "diego", "priya", "emil", "emilia", "diana", "john",
+    "alex", "alexander", "david", "michael", "james", "daniel", "chris", "mark",
+    "paul", "kevin", "brian", "andrew", "ryan", "sam", "samuel", "emma", "olivia",
+    "sophia", "sofia", "liam", "noah", "lucas", "mateo", "carlos", "luis", "laura",
+    "julia", "claire", "rachel", "hannah", "jessica", "ashley", "megan", "jason",
+    "justin", "eric", "adam", "tom", "thomas", "ben", "benjamin", "jack", "luke",
+    "nick", "matt", "matthew", "jake", "tim", "greg", "peter", "robert", "william",
+    "richard", "charles", "joseph", "anthony", "steven", "kenneth", "george",
+    "edward", "ronald", "jeffrey", "frank", "scott", "stephen", "patrick", "henry",
+    "carl", "arthur", "roger", "juan", "jonathan", "keith", "eugene", "mason",
+    "philip", "louis", "alice", "grace", "chloe", "zoe", "maya", "nina", "lisa",
+    "amy", "karen", "nancy", "helen", "sandra", "carol", "michelle", "stephanie",
+    "rebecca", "cynthia", "angela", "nicole", "samantha", "katherine", "christine",
+    "catherine", "victoria", "natalie", "amanda", "melissa", "heather", "julie",
+    "kelly", "lauren", "andrea", "isabella", "charlotte", "amelia", "elizabeth",
+    "mila", "ella", "camila", "nora", "lily", "eleanor", "stella", "leah", "lucy",
+    "caroline", "jane", "anna", "maria", "elena", "olga",
+    # Common Russian / CIS first names (Latin + Cyrillic)
+    "ivan", "dmitry", "sergey", "andrey", "maxim", "denis", "igor", "valentin",
+    "roman", "artem", "vlad", "nikita", "pavel", "oleg", "anton", "mikhail",
+    "kirill", "viktor", "alexey", "konstantin", "boris", "vadim", "vitaly",
+    "ilya", "leonid", "ruslan", "timur", "damir", "amir", "natalia", "marina",
+    "irina", "svetlana", "tatiana", "ekaterina", "anastasia", "daria", "polina",
+    "ksenia", "alina", "kristina", "yulia", "oksana",
+    "иван", "дмитрий", "сергей", "андрей", "максим", "денис", "игорь", "валентин",
+    "роман", "артем", "артём", "влад", "владислав", "никита", "павел", "олег",
+    "антон", "михаил", "кирилл", "виктор", "алексей", "александр", "константин",
+    "борис", "вадим", "виталий", "илья", "леонид", "руслан", "тимур", "дамир",
+    "анна", "мария", "елена", "ольга", "наталья", "марина", "ирина", "светлана",
+    "татьяна", "екатерина", "анастасия", "дарья", "полина", "ксения", "алина",
+    "кристина", "юлия", "оксана", "виктория", "диана", "эмиль", "эмилия",
+})
+
+_RU_SURNAME_SUFFIX_RE = re.compile(
+    r"(?:ов|ев|ин|ова|ева|ина|ский|ская|цкий|цкая|енко|чук|юк|вич)$",
+    re.I,
+)
+
+
+def _norm_basic(text: str) -> str:
+    s = unicodedata.normalize("NFKC", text or "").replace("ё", "е").replace("Ё", "Е")
+    return re.sub(r"\s+", " ", s.lower()).strip()
+
+
+_TS_LINE_RE = re.compile(r"^\[(?:\d{1,3}:\d{2}(?:\.\d+)?)\]\s*")
+
+
+def _raw_segments_for_matching(raw_text: str) -> list[str]:
+    """Split raw_text into matching segments: merge consecutive timed-speech lines, keep plain newlines separate."""
+    segments: list[str] = []
+    timed_buf: list[str] = []
+
+    def _flush() -> None:
+        if timed_buf:
+            segments.append(_norm_basic(" ".join(timed_buf)))
+            timed_buf.clear()
+
+    for line in (raw_text or "").splitlines():
+        s = line.strip()
+        if not s:
+            _flush()
+            continue
+        if _TS_LINE_RE.match(s):
+            timed_buf.append(_TS_LINE_RE.sub("", s))
+        else:
+            _flush()
+            segments.append(_norm_basic(s))
+    _flush()
+    return [seg for seg in segments if seg]
+
+
+def _text_matches_raw(candidate: str, raw_text: str | None, *, threshold: float = 0.85) -> bool:
+    """True if candidate matches a raw_text segment verbatim or via contiguous-window fuzzy ratio >= threshold."""
+    cand = _norm_basic(candidate)
+    if not cand or not (raw_text or "").strip():
+        return False
+
+    segments = _raw_segments_for_matching(raw_text or "")
+    if not segments:
+        return False
+
+    # Fast exact check within a single segment (prevents fusing unrelated lines like "React\nCodearia Frontend")
+    if len(cand) <= 3:
+        pat = re.compile(rf"(?<![a-zа-я0-9]){re.escape(cand)}(?![a-zа-я0-9])")
+        if any(pat.search(seg) for seg in segments):
+            return True
+    elif any(cand in seg for seg in segments):
+        return True
+
+    cand_compact = re.sub(r"[\s._-]+", "", cand)
+    cand_words = [w.strip("._+#-") for w in _WORD_SEQ_RE.findall(cand) if w.strip("._+#-")]
+    if not cand_words:
+        return False
+
+    k = len(cand_words)
+    cand_joined = " ".join(cand_words)
+    cand_len = len(cand_joined)
+    min_w = max(1, k - 1)
+    max_w = k + 1
+
+    for seg in segments:
+        raw_words = [w.strip("._+#-") for w in _WORD_SEQ_RE.findall(seg) if w.strip("._+#-")]
+        n_raw = len(raw_words)
+        if not n_raw:
+            continue
+        for w_size in range(min_w, max_w + 1):
+            if w_size > n_raw:
+                continue
+            for i in range(n_raw - w_size + 1):
+                window_words = raw_words[i : i + w_size]
+                if len(cand_compact) >= 5 and "".join(window_words) == cand_compact:
+                    return True
+                # Only run fuzzy matching on same-word-count windows (prevents "Extra Foo Bar" matching "Foo Bar")
+                if w_size != k:
+                    continue
+                window_str = " ".join(window_words)
+                w_len = len(window_str)
+                if (2 * min(cand_len, w_len)) / max(1, cand_len + w_len) < threshold:
+                    continue
+                if difflib.SequenceMatcher(None, cand_joined, window_str).ratio() >= threshold:
+                    return True
+    return False
+
+
+def _is_person_name_tool(name: str, raw_text: str | None = None) -> bool:
+    """Detect «Имя Фамилия», «Role Имя Фамилия», and standalone job titles."""
+    cleaned = re.sub(r"\s+", " ", unicodedata.normalize("NFKC", name or "")).strip()
+    if not cleaned:
+        return True
+    low = cleaned.lower()
+    if _JOB_TITLE_TOOL_RE.match(low):
+        return True
+
+    # Strip leading role words (e.g. "Growth Marcus Webb", "Founder Diego Ruiz")
+    stripped = _ROLE_PREFIX_RE.sub("", cleaned).strip()
+    had_role_prefix = stripped.lower() != low and bool(stripped)
+    tokens = stripped.split()
+
+    if len(tokens) == 2 and all(re.fullmatch(r"[A-ZА-ЯЁ][a-zа-яё]{1,18}", t) for t in tokens):
+        t0, t1 = tokens[0].lower(), tokens[1].lower()
+        if t0 not in _TECH_PRODUCT_WORDS and t1 not in _TECH_PRODUCT_WORDS:
+            if t0 in _COMMON_FIRST_NAMES or t1 in _COMMON_FIRST_NAMES:
+                return True
+            if had_role_prefix:
+                return True
+            if _RU_SURNAME_SUFFIX_RE.search(t1) or _RU_SURNAME_SUFFIX_RE.search(t0):
+                return True
+
+    # Contextual person signal in raw_text (e.g. "Priya Anand — Founder", "Тгк Денисов Валентин")
+    if raw_text and len(tokens) == 2:
+        esc = re.escape(stripped)
+        if re.search(
+            rf"{esc}\s*[—–\-:|]\s*(?:head\s+of|vp\b|founder|co-?founder|ceo|cto|cmo|marketing|sales|growth|engineer|designer|manager|lead|developer|director)",
+            raw_text,
+            re.I,
+        ):
+            return True
+        if re.search(rf"(?:меня\s+зовут|автор[:\s]+|тгк\s+){esc}\b", raw_text, re.I):
+            return True
+    return False
+
+
+def _is_asr_or_ocr_garbage_tool(name: str) -> bool:
+    """Reject ASR mishearings, OCR gibberish, keyboard F-keys, and UI chrome labels."""
+    cleaned = re.sub(r"\s+", " ", unicodedata.normalize("NFKC", name or "")).strip()
+    if not cleaned or len(cleaned) < 2:
+        return True
+    low = cleaned.lower()
+    if low in _KNOWN_ASR_GARBAGE_TOOLS:
+        return True
+    if _UI_CHROME_TOOL_RE.search(cleaned):
+        return True
+
+    toks = cleaned.split()
+    # Keyboard F-key clusters (F2 F3 F4, ClauG F4 F5 F6)
+    if sum(1 for t in toks if _FKEY_RE.match(t)) >= 2:
+        return True
+
+    # Multi-word tool containing suspicious 2-char non-tech uppercase/mixed stub (Sed CL, BK Ro, Ei PT)
+    if len(toks) >= 2:
+        for t in toks:
+            tl = t.lower()
+            if len(t) == 2 and t.isalpha() and tl not in _ALLOWED_TECH_SHORT and (t.isupper() or (t[0].isupper() and t[1].islower() and len(toks) == 2 and len(toks[0]) <= 3)):
+                if tl not in {"vs", "ai", "go", "js", "ts", "ui", "ux", "os", "db", "io", "ml", "dl", "vr", "ar", "ci", "cd", "pr", "qa", "tg", "vk", "yt", "ig", "cc", "by", "my", "to", "in", "on", "of", "no"}:
+                    return True
+
+    for t in toks:
+        if _ALLOWED_ALNUM_TOKEN_RE.match(t):
+            continue
+        # Garbled mixed letter-digit-letter noise (G5T6, C17CTA, PA36OP, A03000, CO5X, I1A, BE3)
+        if re.search(r"[A-Za-z]\d+[A-Za-z]", t) or re.search(r"^[A-Z]{1,3}\d{2,}[A-Z0-9]*$", t):
+            return True
+        if re.fullmatch(r"[A-Z]{2}\d", t):
+            return True
+        # Weird trailing single uppercase OCR artifact (ClauG, SInX, AUQIO) or 3+ case flips (EdTL, LearIng)
+        if re.fullmatch(r"[A-Z][a-z]{2,}[A-Z]", t) and t.lower() not in {"openai", "fastai"}:
+            return True
+        if len(t) >= 4 and re.search(r"[a-z][A-Z][a-z][A-Z]", t):
+            return True
+    return False
+
+
+def validate_card_tools(
+    tools: list[str] | None,
+    raw_text: str | None,
+    *,
+    canon: dict | None = None,
+    fuzzy_threshold: float = 0.85,
+) -> list[str]:
+    """Post-LLM tools validator: exact/fuzzy >=0.85 in raw_text, no people names, no ASR/OCR garbage."""
+    if not tools:
+        return []
+    banned = {str(b).strip().lower() for b in ((canon or {}).get("banned_tools") or []) if str(b).strip()}
+    raw_norm = _norm_basic(raw_text or "")
+    has_raw = len(raw_norm) >= 10
+
+    kept: list[str] = []
+    seen_keys: set[str] = set()
+    for item in tools:
+        cleaned = _PAREN_NOTE_RE.sub("", unicodedata.normalize("NFKC", str(item or ""))).strip(" .,:;\"'«»")
+        cleaned = re.sub(r"\s+", " ", cleaned)
+        if not cleaned or len(cleaned) < 2 or cleaned.isdigit():
+            continue
+        key = cleaned.lower()
+        if key in seen_keys or key in banned:
+            continue
+        if _is_asr_or_ocr_garbage_tool(cleaned):
+            continue
+        if _is_person_name_tool(cleaned, raw_text):
+            continue
+        if has_raw and not _text_matches_raw(cleaned, raw_text, threshold=fuzzy_threshold):
+            continue
+        seen_keys.add(key)
+        kept.append(cleaned)
+
+    # Collapse near-duplicate ASR variants in the same card (e.g. "Synx AI" alongside "Syntax AI")
+    if len(kept) <= 1:
+        return kept
+    final: list[str] = []
+    for cand in kept:
+        cl = cand.lower()
+        dropped = False
+        for other in kept:
+            ol = other.lower()
+            if cl == ol or len(ol) <= len(cl):
+                continue
+            if difflib.SequenceMatcher(None, cl, ol).ratio() >= 0.80:
+                # Same trailing token (e.g. "AI") or substring-corrupted shorter form
+                if cl.split()[-1] == ol.split()[-1] and len(cl.split()) == len(ol.split()):
+                    dropped = True
+                    break
+        if not dropped:
+            final.append(cand)
+    return final
+
+
+_PURE_META_TAGS = frozenset({
+    "reference", "полезное", "разное", "другое", "видео", "video",
+})
+
+_TAG_TOPIC_CUES: dict[str, tuple[str, ...]] = {
+    "ai монтаж": ("монтаж", "видеоредакт", "capcut", "капкат", "premiere", "after effects", "davinci", "remotion", "склейк"),
+    "видеомонтаж": ("монтаж", "видеоредакт", "capcut", "капкат", "premiere", "after effects", "davinci", "remotion"),
+    "motion": ("motion", "моушн", "after effects", "remotion", "gsap", "lottie", "rive", "jitter", "кинетическ", "шейдер"),
+    "анимация текста": ("кинетическ", "анимация текста", "text animation", "типограф"),
+    "дизайн": ("дизайн", "design", "figma", "фигм", "типограф", "шрифт", "вёрстк", "верстк", "брендинг", "ui/ux", "tailwind", "svg", "css"),
+    "ai": ("ai", "ии", "нейросет", "llm", "gpt", "claude", "gemini", "промпт", "prompt", "агент", "agent"),
+    "ai agents": ("агент", "agent", "mcp", "скилл", "skill", "автономн"),
+    "llm": ("llm", "нейросет", "модел", "gpt", "claude", "gemini", "промпт", "токен"),
+    "маркетинг": ("маркетинг", "marketing", "трафик", "реклам", "воронк", "лид", "конверс", "оффер", "таргет", "smm"),
+    "продажи": ("продаж", "sales", "лид", "клиент", "чек", "кп", "скрипт", "аутрич", "outreach", "crm"),
+    "программирование": ("код", "code", "программ", "разработ", "python", "javascript", "typescript", "react", "github", "api", "sql", "backend", "frontend"),
+    "бизнес": ("бизнес", "business", "выручк", "прибыл", "доход", "монетиз", "подписк", "агентств", "стартап"),
+    "фриланс": ("фриланс", "freelance", "заказчик", "бирж"),
+    "игры": ("игр", "game", "godot", "unity", "unreal", "gamedev", "геймдев", "уровн"),
+    "seo": ("seo", "поисков", "выдач", "индекс", "семантик", "google search"),
+    "crm": ("crm", "воронк", "сделк", "лид"),
+}
+
+_BRAND_TAG_ALIASES: dict[str, tuple[str, ...]] = {
+    "claude": ("claude", "клод", "anthropic"),
+    "claude code": ("claude code", "клод код"),
+    "chatgpt": ("chatgpt", "chat gpt", "чатгпт"),
+    "gpt": ("gpt", "гпт"),
+    "capcut": ("capcut", "капкат", "cap cut"),
+    "canva": ("canva", "канва"),
+    "figma": ("figma", "фигм"),
+    "cursor": ("cursor", "курсор"),
+    "github": ("github", "гитхаб"),
+    "telegram": ("telegram", "телеграм", "тгк", "t.me"),
+    "youtube": ("youtube", "ютуб"),
+    "instagram": ("instagram", "инстаграм"),
+    "tiktok": ("tiktok", "тикток"),
+    "python": ("python", "питон"),
+    "after effects": ("after effects", "афтер эффект"),
+}
+
+
+def _tag_grounded_in_text(tag_name: str, raw_text: str, tools_lower: set[str]) -> bool:
+    """Check if a tag matches raw_text via exact, Russian/Latin stem, alias, fuzzy >=0.85, or tools."""
+    from app.services.taxonomy import normalize_key
+
+    key = normalize_key(tag_name)
+    if not key:
+        return False
+    if key in tools_lower or tag_name.strip().lower() in tools_lower:
+        return True
+    raw_l = _norm_basic(raw_text)
+    if not raw_l:
+        return False
+
+    aliases = _BRAND_TAG_ALIASES.get(key)
+    if aliases:
+        if any(a in raw_l for a in aliases):
+            return True
+
+    if _text_matches_raw(tag_name, raw_text, threshold=0.85):
+        return True
+
+    # Russian/Latin stem match for inflected topic tags (e.g. "парсинг" <-> "парсить", "промпты" <-> "промптов")
+    raw_words = [w for w in _WORD_SEQ_RE.findall(raw_l) if len(w) >= 3]
+    tag_words = [w for w in _WORD_SEQ_RE.findall(key) if len(w) >= 3]
+    if tag_words:
+        matched_all = True
+        for tw in tag_words:
+            stem = tw[:5] if len(tw) >= 6 else (tw[:4] if len(tw) >= 5 else tw)
+            if any(rw.startswith(stem) or difflib.SequenceMatcher(None, tw, rw).ratio() >= 0.85 for rw in raw_words):
+                continue
+            matched_all = False
+            break
+        if matched_all:
+            return True
+    return False
+
+
+def validate_card_tags(
+    raw_tags: list[str] | None,
+    *,
+    raw_text: str | None,
+    source_type: str = "",
+    title: str = "",
+    tools: list[str] | None = None,
+    tag_map: dict | None = None,
+    max_tags: int = 5,
+) -> list[str]:
+    """Validate LLM tags against dictionary cues and text presence so unrelated tags never leak across cards."""
+    from app.services.taxonomy import normalize_key
+
+    if not raw_tags:
+        return []
+    raw_s = raw_text or ""
+    raw_l = _norm_basic(raw_s)
+    title_l = _norm_basic(title)
+    combined_l = f"{title_l}\n{raw_l}".strip()
+    raw_word_count = len(_WORD_SEQ_RE.findall(raw_l))
+    substantial_raw = raw_word_count >= 4
+    tools_lower = {normalize_key(t) for t in (tools or []) if t} | {str(t).strip().lower() for t in (tools or []) if t}
+    approved_keys = set((tag_map or {}).keys())
+
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw_tag in raw_tags:
+        name = " ".join(unicodedata.normalize("NFKC", str(raw_tag or "")).strip().lstrip("#").split())
+        if not name or len(name) < 2 or len(name) > 50:
+            continue
+        key = normalize_key(name)
+        if not key or key in seen:
+            continue
+
+        # 1. Pure meta/filler tags (reference, видео, полезное...) are never valid topics
+        if key in _PURE_META_TAGS:
+            continue
+
+        # 2. Container/format tag "reels": only valid when Reels is genuinely the topic
+        if key == "reels":
+            reels_hits = len(re.findall(r"\b(?:reels|рилс\w*)\b", raw_l))
+            if not (re.search(r"\b(?:reels|рилс\w*)\b", title_l) or reels_hits >= 2):
+                continue
+
+        # 3. Brand/product tags (capitalized Latin or known brand — EVEN IF approved in tag_map)
+        is_brand = bool(re.search(r"[A-Z][a-z]", name)) or key in _BRAND_TAG_ALIASES
+        if is_brand:
+            if not _tag_grounded_in_text(name, raw_s, tools_lower):
+                continue
+        # 4. Broad topic dictionary tags: require at least one topic cue in text
+        elif key in _TAG_TOPIC_CUES:
+            if substantial_raw:
+                cues = _TAG_TOPIC_CUES[key]
+                if not any(c in combined_l for c in cues):
+                    continue
+        # 5. Any other proposed tag: on real materials must be grounded in text/tools or validated dictionary
+        elif substantial_raw:
+            if not _tag_grounded_in_text(name, raw_s, tools_lower):
+                if key not in approved_keys:
+                    continue
+                # Even an approved custom tag must appear in text so it doesn't copy across unrelated cards
+                continue
+
+        seen.add(key)
+        out.append(name)
+        if len(out) >= max_tags:
+            break
+    return out
+
+
+_HARD_CTA_RE = re.compile(
+    r"(?:"
+    r"напиш(?:и|ите)\s+[^.!?]{0,60}комментар|"
+    r"пиши(?:те)?\s+[^.!?]{0,40}в\s+комментар|"
+    r"остав(?:ь|ьте)\s+[^.!?]{0,40}комментар|"
+    r"попроси(?:те)?\s+[^.!?]{0,40}комментар|"
+    r"делитесь\s+[^.!?]{0,40}комментар|"
+    r"в\s+комментариях\b|"
+    r"в\s+директ\b|"
+    r"в\s+лс\b|"
+    r"подпис(?:ывайся|ывайтесь|аться|шись)\b|"
+    r"постав(?:ь|ьте)\s+лайк|"
+    r"сохран(?:и|ите)\s+(?:материал|пост|ролик|видео|себе|чтобы)|"
+    r"ссылк[ауи]\s+(?:в\s+шапке|в\s+профиле|в\s+описании|в\s+био|в\s+актуальн)|"
+    r"в\s+актуальном\s+профил|"
+    r"получи(?:те)?\s+(?:прямую\s+)?ссылку|"
+    r"переходи(?:те)?\s+по\s+ссылке|"
+    r"попробуй(?:те)?\s+бесплатно\s+по\s+ссылке|"
+    r"оформив\s+доступ\s+через\s+telegram|"
+    r"\bcomment\s+[\"«']?\w+|"
+    r"\blink\s+in\s+bio\b|\bdm\s+me\b|\bsubscribe\s+to\b"
+    r")",
+    re.I,
+)
+
+_SOFT_IMPERATIVE_CTA_START_RE = re.compile(
+    r"^(?:попробуй(?:те)?|используй(?:те)?|сохрани(?:те)?|посмотри(?:те)?|"
+    r"переходи(?:те)?|перейди(?:те)?|подключай(?:те)?|запусти(?:те)?|"
+    r"внедряй(?:те)?|протестируй(?:те)?|начни(?:те)?|забирай(?:те)?|"
+    r"скачай(?:те)?|оцени(?:те)?|подпишись|подписывайтесь|напиши(?:те)?|"
+    r"попроси(?:те)?|делитесь|try\s+it|check\s+out|subscribe)\b",
+    re.I,
+)
+
+_TRAILING_CTA_CLAUSE_RE = re.compile(
+    r"(?:[,;]\s*(?:а\s+)?(?:чтобы\s+получить|написав\s+[^.!?]{0,50}комментар|подпишись|переходи\s+по\s+ссылке)[^.!?]*$)",
+    re.I,
+)
+
+_GENERIC_TECH_ACRONYMS = frozenset({
+    "ии", "ai", "api", "url", "urls", "llm", "llms", "mcp", "rag", "ats", "hr",
+    "it", "pr", "ui", "ux", "pdf", "csv", "svg", "html", "html5", "css", "seo",
+    "geo", "cro", "crm", "b2b", "b2c", "smm", "vpn", "ide", "cli", "sdk", "sql",
+    "faq", "gpu", "cpu", "ram", "os", "pc", "ru", "en", "tg", "cta", "ocr", "asr",
+    "json", "xml", "yaml", "http", "https", "saas", "mvp", "kpi", "roi", "ltv",
+    "2d", "3d", "4k", "8k", "fps", "nlp", "ml", "dl", "bot", "bots", "app", "web",
+})
+
+_SENT_SPLIT_RE = re.compile(r"(?<=[.!?…])\s+(?=[A-ZА-ЯЁ0-9«\"(])")
+
+
+def is_cta_sentence(sentence: str) -> bool:
+    """True if a sentence is a hard call-to-action (comment keyword, DM, subscribe, link in bio)."""
+    s = (sentence or "").strip()
+    return bool(s and _HARD_CTA_RE.search(s))
+
+
+def _split_sentences(text: str) -> list[str]:
+    clean = re.sub(r"\s+", " ", (text or "").strip())
+    if not clean:
+        return []
+    parts = [p.strip() for p in _SENT_SPLIT_RE.split(clean) if p.strip()]
+    return parts or [clean]
+
+
+def _extract_raw_numbers_expanded(raw_text: str) -> set[str]:
+    from app.services.grounding import extract_numbers
+
+    nums = set(extract_numbers(raw_text or ""))
+    # Handle shorthand like 60k -> 60000, 1.4k -> 1400, 200 тыс -> 200000
+    for m in re.finditer(r"\b(\d+(?:[.,]\d+)?)\s*(?:k|к|тыс\.?)\b", raw_text or "", re.I):
+        try:
+            val = float(m.group(1).replace(",", "."))
+            nums.add(str(int(round(val * 1000))))
+            nums.add(m.group(1).replace(",", "."))
+        except ValueError:
+            pass
+    return nums
+
+
+def _sentence_ungrounded_count(
+    sentence: str,
+    raw_text: str,
+    ctx,
+    raw_nums: set[str],
+    allowed_lower: set[str],
+) -> int:
+    """Count concrete ungrounded numbers or proper entities in one summary sentence."""
+    from app.services.grounding import _number_prefix_ok, entity_grounded, extract_entities, extract_numbers, norm
+
+    bad = 0
+    # 1. Significant quantitative numbers (>10, or decimal/version)
+    for num in extract_numbers(sentence):
+        if num in raw_nums or any(_number_prefix_ok(num, bn) for bn in raw_nums):
+            continue
+        try:
+            fval = float(num)
+        except ValueError:
+            continue
+        # Small structural integers (1..10) like "2 подхода", "3 этапа" are editorial structure
+        if "." not in num and 0 <= fval <= 10:
+            continue
+        bad += 1
+
+    # 2. Distinctive proper entities (Latin brands, CamelCase, quoted titles, CAPS)
+    for ent in extract_entities(sentence):
+        en = norm(ent)
+        if not en or len(en) < 3 or en in _GENERIC_TECH_ACRONYMS:
+            continue
+        if en in allowed_lower or any(en == a or en in a for a in allowed_lower if len(a) >= 3):
+            continue
+        if entity_grounded(ent, ctx, blob="full"):
+            continue
+        if _text_matches_raw(ent, raw_text, threshold=0.85):
+            continue
+        bad += 1
+    return bad
+
+
+def clean_and_verify_summary(
+    summary: str,
+    raw_text: str | None,
+    *,
+    main_idea: str = "",
+    tools: list[str] | None = None,
+    source_url: str | None = None,
+) -> str:
+    """Strip CTA/promo fluff from summary and lightly fact-check sentences against raw_text (zero LLM)."""
+    from urllib.parse import urlparse
+
+    from app.services.grounding import GroundingContext, norm
+
+    text = re.sub(r"\s+", " ", (summary or "").strip())
+    if not text:
+        return ""
+
+    sentences = _split_sentences(text)
+
+    # Pass 1: drop hard CTA sentences and trim embedded trailing CTA clauses
+    no_hard_cta: list[str] = []
+    for sent in sentences:
+        if is_cta_sentence(sent):
+            continue
+        trimmed = _TRAILING_CTA_CLAUSE_RE.sub("", sent).strip(" ,;—–-")
+        if trimmed and not is_cta_sentence(trimmed):
+            if trimmed[-1] not in ".!?…":
+                trimmed += "."
+            no_hard_cta.append(trimmed)
+
+    # Pass 2: drop soft imperative CTA sentences if at least one factual sentence remains
+    factual = [s for s in no_hard_cta if not _SOFT_IMPERATIVE_CTA_START_RE.match(s)]
+    candidates = factual if factual else no_hard_cta
+
+    # Fallback to cleaned main_idea if every sentence in summary was pure CTA
+    if not candidates and main_idea:
+        mi_sents = [s for s in _split_sentences(main_idea) if not is_cta_sentence(s)]
+        if mi_sents:
+            candidates = mi_sents
+
+    if not candidates:
+        return ""
+
+    # Pass 3: lightweight fact-check against raw_text when substantial raw_text exists
+    raw_s = (raw_text or "").strip()
+    if len(raw_s) < 40:
+        return " ".join(candidates)
+
+    ctx = GroundingContext.from_raw(raw_s)
+    raw_nums = _extract_raw_numbers_expanded(raw_s)
+    allowed_lower: set[str] = {norm(t) for t in (tools or []) if t}
+    if source_url:
+        try:
+            host = norm(urlparse(source_url).hostname or "")
+            if host:
+                allowed_lower.add(host)
+                bare = host[4:] if host.startswith("www.") else host
+                allowed_lower.add(bare)
+                for p in re.split(r"[.-]+", bare):
+                    if len(p) >= 3:
+                        allowed_lower.add(p)
+        except Exception:
+            pass
+
+    scored = [
+        (s, _sentence_ungrounded_count(s, raw_s, ctx, raw_nums, allowed_lower))
+        for s in candidates
+    ]
+    clean_grounded = [s for s, bad in scored if bad == 0]
+    if clean_grounded:
+        return " ".join(clean_grounded)
+
+    # If all sentences had minor ungrounded entities, check if main_idea is cleaner
+    if main_idea:
+        mi_clean = [s for s in _split_sentences(main_idea) if not is_cta_sentence(s)]
+        if mi_clean:
+            mi_bad = sum(
+                _sentence_ungrounded_count(s, raw_s, ctx, raw_nums, allowed_lower) for s in mi_clean
+            )
+            best_bad = min(bad for _, bad in scored)
+            if mi_bad == 0 and best_bad > 0:
+                return " ".join(mi_clean)
+
+    # Never drop everything silently — keep sentences with minimal ungrounded count
+    min_bad = min(bad for _, bad in scored)
+    best = [s for s, bad in scored if bad == min_bad]
+    return " ".join(best)
+
 
 def _refresh_card_after_ocr(material: Material) -> None:
     """After moments atlas rebuild: same merge/ground path as card apply (sync)."""
@@ -49,7 +738,7 @@ def _refresh_card_after_ocr(material: Material) -> None:
     tools, links = merge_card_resources(
         material.tools or [], material.links or [], harvest, raw_text=material.raw_text
     )
-    material.tools = tools
+    material.tools = validate_card_tools(tools, material.raw_text)
     # Keep existing verified github links; drop dead ones already filtered at apply
     material.links = links or material.links
     if material.digest:
@@ -171,15 +860,16 @@ async def _taxonomy(session: AsyncSession) -> tuple[list[str], list[str], dict, 
     return tax.categories, tax.approved_tags, tax.cat_by_key, tax.tag_by_key
 
 
-async def load_global_canon(session: AsyncSession) -> dict:
+async def load_global_canon(session: AsyncSession, *, user_id: str | None = None) -> dict:
     """Owner canon from global corrections (aliases / repos / banned_tools)."""
     from app.models import Correction
 
     canon: dict = {"aliases": {}, "repos": {}, "banned_tools": []}
     try:
-        rows = (
-            await session.execute(select(Correction).where(Correction.scope == "global"))
-        ).scalars().all()
+        q = select(Correction).where(Correction.scope == "global")
+        if user_id is not None:
+            q = q.where(Correction.user_id == user_id)
+        rows = (await session.execute(q)).scalars().all()
         for r in rows:
             v = r.value if isinstance(r.value, dict) else {"value": r.value}
             if r.field == "alias":
@@ -206,7 +896,7 @@ async def _apply_card(session: AsyncSession, material: Material, card, cat_map, 
         "links": material.links,
         "score": material.usefulness_score,
     }
-    canon = await load_global_canon(session)
+    canon = await load_global_canon(session, user_id=getattr(material, "user_id", None))
 
     if "title" not in locked:
         material.title = normalize_brand_names(card.title or "")
@@ -279,14 +969,25 @@ async def _apply_card(session: AsyncSession, material: Material, card, cat_map, 
     tools, links = merge_card_resources(
         card_tools, card_links, harvest, raw_text=material.raw_text, canon=canon
     )
+    tools = validate_card_tools(tools, material.raw_text, canon=canon)
     if "tools" not in locked:
         material.tools = tools
+    if "summary" not in locked:
+        material.summary = clean_and_verify_summary(
+            material.summary or "",
+            material.raw_text,
+            main_idea=material.main_idea or "",
+            tools=tools,
+            source_url=material.source_url,
+        )
     material.technologies = card.technologies
     if "links" not in locked:
         # Online verification: unverified links stay visible but marked
         try:
+            from app.pipelines.web_reader import filter_service_links
             from app.services.verify import verify_links
 
+            links = filter_service_links(links)
             links = await verify_links(links)
             # Dead links (verified=no, e.g. 404 slug artifacts) are noise — drop
             links = [li for li in links if li.get("verified") != "no"]
@@ -370,22 +1071,15 @@ async def _apply_card(session: AsyncSession, material: Material, card, cat_map, 
 
     seen_tag_ids: set[int] = set()
     applied_tag_names: list[str] = []
-    _tag_ctx = None
-    for tag_name in card.tags or []:
-        # Capitalized Latin brand/product tags not already in taxonomy must be
-        # grounded in evidence (no ChatGPT tag on a Claude video); keep known
-        # taxonomy tags and lowercase/Cyrillic concepts.
-        tag_key = (tag_name or "").strip().lower()
-        if re.search(r"[A-Z][a-z]", tag_name or "") and tag_key not in tag_map:
-            try:
-                from app.services.grounding import GroundingContext, entity_grounded
-
-                if _tag_ctx is None:
-                    _tag_ctx = GroundingContext.from_raw(material.raw_text)
-                if not entity_grounded(tag_name, _tag_ctx):
-                    continue
-            except Exception:
-                pass
+    validated_tags = validate_card_tags(
+        list(card.tags or []),
+        raw_text=material.raw_text,
+        source_type=material.source_type or "",
+        title=material.title or "",
+        tools=tools,
+        tag_map=tag_map,
+    )
+    for tag_name in validated_tags:
         tag = await resolve_tag(
             session,
             tag_name,
@@ -457,6 +1151,11 @@ def _has_card_content(material: Material) -> bool:
     )
 
 
+def should_auto_explain(depth: str | None, trust_level: str | None = None) -> bool:
+    """Only eager-build detailed explanations in `detailed` depth; compact/standard stay 1-call and build on demand."""
+    return (depth or "standard").strip().lower() == "detailed"
+
+
 async def process_material(session: AsyncSession, material_id: str, *, force_full: bool = False) -> Material:
     settings = get_settings()
     result = await session.execute(
@@ -498,11 +1197,16 @@ async def process_material(session: AsyncSession, material_id: str, *, force_ful
             if reloaded is not None:
                 material = reloaded
 
+    from app.services.key_pool import call_with_supported_kwargs
+    from app.services.quotas import QuotaExceededError, llm_user_scope
+
+    mat_uid = getattr(material, "user_id", None)
     try:
+      with llm_user_scope(mat_uid):
         if not settings.ai_ready and not await any_provider_ready(session):
             raise RuntimeError("Нет API ключей — добавь Groq/Gemini в Настройках или .env")
 
-        app_cfg = await get_app_settings(session)
+        app_cfg = await call_with_supported_kwargs(get_app_settings, session, user_id=mat_uid)
         stage = _decide_stage(
             material.source_type,
             material.duration_seconds,
@@ -607,23 +1311,19 @@ async def process_material(session: AsyncSession, material_id: str, *, force_ful
         else:
             # Enrichment based on settings (reload material after nested commits)
             try:
-                app_cfg = await get_app_settings(session)
+                app_cfg = await call_with_supported_kwargs(
+                    get_app_settings, session, user_id=getattr(material, "user_id", None)
+                )
                 depth = app_cfg.get("default_depth") or "standard"
                 result2 = await session.execute(
                     select(Material).where(Material.id == material_id)
                 )
                 material = result2.scalars().first() or material
-                if depth == "detailed":
+                if should_auto_explain(depth, getattr(material, "trust_level", None)):
                     from app.services.enrichment import build_explanation, build_evaluation
 
                     await build_explanation(session, material)
                     await build_evaluation(session, material)
-                elif getattr(material, "trust_level", None) == "mcp_safe":
-                    # Trust gate passed → always produce teacher pack for MCP
-                    from app.services.enrichment import build_explanation
-
-                    if not (material.detailed_explanation or "").strip():
-                        await build_explanation(session, material)
                 if depth == "compact" and not (material.digest or "").strip():
                     from app.services.enrichment import rebuild_digest
 
@@ -736,6 +1436,9 @@ async def process_material(session: AsyncSession, material_id: str, *, force_ful
             else:
                 material.processing_status = ProcessingStatus.FAILED.value
                 material.processing_stage = None
-                material.error_message = f"{type(e).__name__}: {str(e)[:800]}"
+                if isinstance(e, QuotaExceededError):
+                    material.error_message = e.message[:800]
+                else:
+                    material.error_message = f"{type(e).__name__}: {str(e)[:800]}"
             await session.commit()
         raise

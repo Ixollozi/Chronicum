@@ -15,7 +15,7 @@ from app.logging_setup import get_logger, setup_logging
 from app.models import Material, MaterialTag, ProcessingStatus, Tag, TagStatus
 from app.search import answer_question
 from app.services.processing import create_material, needs_enqueue
-from app.services.queue import enqueue_material
+from app.services.queue import enqueue_batch_materials, enqueue_material
 from app.services.storage import file_sha256, save_bytes, text_sha256
 
 log = get_logger(__name__)
@@ -40,6 +40,19 @@ def _owner_cb(cb: CallbackQuery) -> bool:
 
 async def enqueue(material_id: str, force_full: bool = False) -> None:
     await enqueue_material(material_id, force_full)
+
+
+_DEFAULT_BOT_ENQUEUE = enqueue
+
+
+async def enqueue_batch(
+    items: list[tuple[str, str | None]], force_full: bool = False
+) -> None:
+    if enqueue is _DEFAULT_BOT_ENQUEUE:
+        await enqueue_batch_materials(items, force_full=force_full)
+        return
+    for mid, _ in items:
+        await enqueue(mid, force_full=force_full)
 
 
 def card_short(m: Material) -> str:
@@ -609,66 +622,56 @@ def create_dispatcher() -> Dispatcher:
         if not _owner_ok(message):
             return
         text = (message.text or "").strip()
-        if not text or text.startswith("/"):
+        if not text:
             return
 
-        is_question = text.endswith("?") or text.lower().startswith(
-            ("как ", "что ", "зачем ", "почему ", "where ", "what ", "how ", "найди", "search")
-        )
+        from app.services.composer import run_composer, strip_mode_prefix
 
-        from app.services.composer import extract_urls, run_composer, _url_paste_only
-
-        urls = extract_urls(text)
-        if urls and _url_paste_only(text, urls) and not is_question:
-            if not await _need_ai(message):
-                return
-            try:
-                async with SessionLocal() as session:
-                    result = await run_composer(session, text, mode="knowledge")
-            except ValueError as e:
-                await message.answer(str(e))
-                return
-            lines = [result.message]
-            for it in result.items or []:
-                mark = "·" if it.get("already_exists") else "+"
-                lines.append(f"{mark} `{it['id']}`")
-            await message.answer("\n".join(lines)[:4000])
-            return
-
-        if is_question:
-            if not await _need_ai(message):
-                return
-            async with SessionLocal() as session:
-                answer, _ = await answer_question(session, text)
-            await message.answer(answer[:4000])
+        _, slash_mode = strip_mode_prefix(text)
+        if text.startswith("/") and slash_mode is None:
             return
 
         if not await _need_ai(message):
             return
-        content_hash = text_sha256(text)
-        async with SessionLocal() as session:
-            out = await create_material(
-                session,
-                source_type="note",
-                note_text=text,
-                content_hash=content_hash,
-                user_id=message.from_user.id if message.from_user else None,
-                chat_id=message.chat.id,
-                title=text[:80],
-            )
-            m = getattr(out, "material", out)
-            already = bool(getattr(out, "already_exists", False))
-            if already and getattr(m, "processing_status", None) == ProcessingStatus.FAILED.value:
-                m.processing_status = ProcessingStatus.QUEUED.value
-                m.processing_stage = None
-                m.error_message = None
-                await session.commit()
-        if already and not needs_enqueue(m, already):
-            await message.answer(f"Already exists:\n{card_short(m)}")
+
+        try:
+            async with SessionLocal() as session:
+                result = await run_composer(
+                    session,
+                    text,
+                    mode="auto",
+                    user_id=message.from_user.id if message.from_user else None,
+                    chat_id=message.chat.id,
+                    scope_search=False,
+                    create_material_fn=create_material,
+                    enqueue_fn=enqueue,
+                    enqueue_batch_fn=enqueue_batch,
+                    answer_question_fn=answer_question,
+                )
+        except ValueError as e:
+            await message.answer(str(e)[:4000])
             return
-        if not already or needs_enqueue(m, already):
-            await enqueue(m.id)
-        await message.answer(f"Принято (note), в очереди.\nid: `{m.id}`")
+
+        if result.intent in ("search", "refuse"):
+            await message.answer((result.answer or result.message)[:4000])
+            return
+
+        items = result.items or []
+        if result.intent == "batch" or len(items) > 1:
+            lines = [result.message]
+            max_listed = 30
+            for it in items[:max_listed]:
+                mark = "·" if it.get("already_exists") else "+"
+                lines.append(f"{mark} `{it['id']}`")
+            if len(items) > max_listed:
+                lines.append(f"… и ещё {len(items) - max_listed}")
+            await message.answer("\n".join(lines)[:4000])
+            return
+
+        if result.material_id:
+            await message.answer(f"{result.message}.\nid: `{result.material_id}`")
+            return
+        await message.answer(result.message[:4000])
 
     return dp
 

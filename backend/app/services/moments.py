@@ -774,10 +774,13 @@ async def build_key_moments(
     if material.source_type not in VIDEO_TYPES:
         raise ValueError("Moments only for video / youtube / instagram / tiktok")
 
-    from app.services.key_pool import get_app_settings
+    from app.services.key_pool import call_with_supported_kwargs, get_app_settings
+    from app.services.quotas import llm_user_scope
 
-    app_cfg = await get_app_settings(session)
-    vision_gate = bool(app_cfg.get("moments_vision_gate"))
+    mat_uid = getattr(material, "user_id", None)
+    with llm_user_scope(mat_uid):
+        app_cfg = await call_with_supported_kwargs(get_app_settings, session, user_id=mat_uid)
+        vision_gate = bool(app_cfg.get("moments_vision_gate"))
 
     vpath = video_path if video_path and Path(video_path).exists() else None
     if not vpath and material.file_path and Path(material.file_path).exists():
@@ -949,31 +952,29 @@ async def build_key_moments(
 
     # LLM / speech fallback if still empty — skip when spoken audio is offtopic
     if not picks and not speech_off:
+        from app.ai import compact_text_for_llm
+
         feed = candidates or segments
         timed_preview = "\n".join(
             f"[{int(s['start'])//60}:{int(s['start'])%60:02d}] {s['text']}" for s in feed[:40]
         )
-        transcript_for_llm = timed_preview or (material.raw_text or "")[:40000]
+        transcript_for_llm = timed_preview or compact_text_for_llm(
+            material.raw_text or "", max_chars=12000, max_ocr_chars=2400
+        )
         harvest = harvest_resources(material.raw_text)
         system = (
-            "You pick KEY VIDEO MOMENTS for screenshots in a personal knowledge base.\n"
-            "Transcript lines are timed [m:ss]. Set t_sec ONLY from those lines (m*60+ss).\n"
-            "quote MUST be a short exact substring of a transcript line.\n"
-            "Prefer instructional beats: UI steps, settings, before/after, lists, formulas, tools.\n"
-            "Title cards like «#4 музыка» and brand lists ARE good moments (not junk).\n"
-            "NEVER pick subscribe CTA / endcard / logo-only frames.\n"
-            "Return ONLY JSON:\n"
-            '{"moments":[{"t_sec":12.5,"quote":"exact phrase","caption":"expected on-screen",'
-            '"why":"why useful","when_to_apply":"when"}]}\n'
-            "Rules: 3–5 moments; ≥4s apart; Russian OK."
+            "Pick 3–5 key video moments (≥4s apart, Russian OK). "
+            "Set t_sec ONLY from timed [m:ss] lines (m*60+ss); quote = exact substring. "
+            "Prefer UI steps, settings, lists, formulas, tools, title cards («#4 музыка»); skip subscribe CTA/logo-only. "
+            'Return ONLY JSON: {"moments":[{"t_sec":12.5,"quote":"exact","caption":"on-screen","why":"why","when_to_apply":"when"}]}'
         )
-        user = (
-            f"Duration seconds: {duration or 'unknown'}\n"
-            f"Title: {material.title}\n"
-            f"Summary: {material.summary}\n"
-            f"Known screen brands: {', '.join(harvest.tools) or '—'}\n"
-            f"Candidate timed transcript (prefer these):\n{transcript_for_llm}"
-        )
+        user_parts = [f"Title: {material.title or ''} (dur={duration or '?' }s)"]
+        if material.summary:
+            user_parts.append(f"Summary: {material.summary[:300]}")
+        if harvest.tools:
+            user_parts.append(f"Brands: {', '.join(harvest.tools)}")
+        user_parts.append(f"Transcript:\n{transcript_for_llm}")
+        user = "\n".join(user_parts)
 
         async def _pick(client):
             raw = await client.complete_text(system, user)

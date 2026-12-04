@@ -67,6 +67,7 @@ def test_security_posture_validation_and_warnings():
         secrets_encryption_key="dedicated-encryption-passphrase",
         allow_query_token=False,
         telegram_owner_id=123456789,
+        rate_limit_enabled=True,
     )
     good.validate_security_posture()
     assert good.security_warnings() == []

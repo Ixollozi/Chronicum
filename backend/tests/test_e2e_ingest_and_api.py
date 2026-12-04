@@ -57,12 +57,12 @@ async def test_e2e_api_ingest_process_search_feedback_filters_graph_cookies_dele
         nonlocal call_idx
         call_idx += 1
         if call_idx == 1:
-            card = KnowledgeCard(
-                title="Оптимизация PostgreSQL с индексами",
-                summary="Практическое руководство по индексам B-Tree и GIN в PostgreSQL.",
-                main_idea="Используй EXPLAIN ANALYZE перед добавлением индексов.",
-                category="Программирование",
-                tags=["postgresql", "fresh-pending-tag"],
+                card = KnowledgeCard(
+                    title="Оптимизация запросов с индексами",
+                    summary="Практическое руководство по индексам B-Tree и GIN в PostgreSQL.",
+                    main_idea="Используй EXPLAIN ANALYZE перед добавлением индексов.",
+                    category="Программирование",
+                    tags=["postgresql", "индексы"],
                 usefulness_signals=UsefulnessSignals(
                     actionability=5, novelty=4, specificity=5, reuse_likelihood=5, personal_fit=5
                 ),
@@ -72,10 +72,11 @@ async def test_e2e_api_ingest_process_search_feedback_filters_graph_cookies_dele
                 technologies=["SQL"],
                 key_ideas=["B-Tree для равенства и диапазонов"],
                 practical_takeaways=["Проверить медленные запросы"],
+                digest="- B-Tree для равенства и диапазонов\n- EXPLAIN ANALYZE перед добавлением индексов",
             )
         else:
             card = KnowledgeCard(
-                title="Индексирование и тюнинг SQL в PostgreSQL",
+                title="Индексирование и тюнинг запросов",
                 summary="Разбор планов выполнения SQL и выбора индексов в PostgreSQL.",
                 main_idea="Индексы ускоряют чтение, но замедляют запись.",
                 category="Программирование",
@@ -87,6 +88,7 @@ async def test_e2e_api_ingest_process_search_feedback_filters_graph_cookies_dele
                 usefulness_reason="Базовый обзор",
                 tools=["PostgreSQL"],
                 technologies=["SQL"],
+                digest="- Индексы ускоряют чтение\n- Индексы замедляют запись",
             )
         return SimpleNamespace(card=card, tokens_in=120, tokens_out=80, provider="groq", model="stub")
 
@@ -147,7 +149,7 @@ async def test_e2e_api_ingest_process_search_feedback_filters_graph_cookies_dele
             r_pending = await client.get("/api/tags?status=pending", headers=headers)
             assert r_pending.status_code == 200
             pending_tags = r_pending.json()
-            fresh = next(t for t in pending_tags if t["name"] == "fresh-pending-tag")
+            fresh = next(t for t in pending_tags if t["name"] == "индексы")
             r_approve = await client.post(f"/api/tags/{fresh['id']}/approve", headers=headers)
             assert r_approve.status_code == 200
             assert r_approve.json()["status"] == "approved"

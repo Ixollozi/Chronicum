@@ -13,6 +13,7 @@ import KnowledgeAtlasCanvas, {
 } from "@/components/KnowledgeAtlasCanvas";
 import {
   client,
+  isAuthError,
   type GraphCluster,
   type GraphEdge,
   type GraphNode,
@@ -73,6 +74,36 @@ type RelatedNeighbor = {
   similarity?: number | null;
 };
 
+function formatGraphLoadError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err || "");
+  if (/failed to fetch|load failed|networkerror|network request failed/i.test(raw)) {
+    return "Не удалось связаться с сервером. Проверьте подключение и повторите попытку.";
+  }
+  if (/^<!doctype\s+html|^<html[\s>]/i.test(raw.trim())) {
+    return "Сервер временно недоступен. Повторите попытку через пару секунд.";
+  }
+  return raw || "Не удалось загрузить атлас";
+}
+
+function isRetryableGraphError(err: unknown): boolean {
+  if (isAuthError(err)) return false;
+  const raw = err instanceof Error ? err.message : String(err || "");
+  return /failed to fetch|load failed|networkerror|50[0234]|временно недоступен|timeout|таймаут/i.test(
+    raw
+  );
+}
+
+let inFlightGraphRequest: Promise<GraphPayload> | null = null;
+
+function fetchGraphDeduplicated(): Promise<GraphPayload> {
+  if (!inFlightGraphRequest) {
+    inFlightGraphRequest = client.graph().finally(() => {
+      inFlightGraphRequest = null;
+    });
+  }
+  return inFlightGraphRequest;
+}
+
 export default function GraphPage() {
   const router = useRouter();
   const atlasRef = useRef<KnowledgeAtlasHandle>(null);
@@ -80,8 +111,10 @@ export default function GraphPage() {
   const searchWrapRef = useRef<HTMLDivElement>(null);
   const filtersWrapRef = useRef<HTMLDivElement>(null);
   const focusAppliedRef = useRef<string | null>(null);
+  const mountedRef = useRef(true);
 
   const [raw, setRaw] = useState<GraphPayload | null>(null);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
   // Selection & hover state
@@ -108,17 +141,38 @@ export default function GraphPage() {
   const [minScore, setMinScore] = useState(0);
 
   const load = useCallback(async () => {
-    try {
-      const payload = await client.graph();
-      setRaw(payload);
-      setError(null);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Не удалось загрузить атлас");
+    setLoading(true);
+    setError(null);
+    let lastErr: unknown = null;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const payload = await fetchGraphDeduplicated();
+        if (!mountedRef.current) return;
+        setRaw(payload);
+        setError(null);
+        setLoading(false);
+        return;
+      } catch (e) {
+        lastErr = e;
+        if (attempt === 0 && isRetryableGraphError(e)) {
+          await new Promise((resolve) => setTimeout(resolve, 400));
+          if (!mountedRef.current) return;
+          continue;
+        }
+        break;
+      }
     }
+    if (!mountedRef.current) return;
+    setError(formatGraphLoadError(lastErr));
+    setLoading(false);
   }, []);
 
   useEffect(() => {
-    load();
+    mountedRef.current = true;
+    void load();
+    return () => {
+      mountedRef.current = false;
+    };
   }, [load]);
 
   const clusters = useMemo<GraphCluster[]>(() => raw?.clusters ?? [], [raw]);
@@ -531,7 +585,7 @@ export default function GraphPage() {
       />
 
       {/* Loading / Error / Empty states */}
-      {!raw && !error && (
+      {!raw && !error && loading && (
         <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
           <div className="atlas-glass rounded-full px-5 py-2.5 text-sm text-[var(--muted)]">
             Загружаю атлас знаний…
@@ -545,10 +599,11 @@ export default function GraphPage() {
             <p className="text-sm text-[var(--warn)]">{error}</p>
             <button
               type="button"
+              disabled={loading}
               onClick={load}
-              className="mt-3 rounded-full bg-[var(--accent)] px-4 py-1.5 text-xs font-medium text-[var(--btn-fg)]"
+              className="mt-3 rounded-full bg-[var(--accent)] px-4 py-1.5 text-xs font-medium text-[var(--btn-fg)] disabled:opacity-60"
             >
-              Повторить
+              {loading ? "Загружаю…" : "Повторить"}
             </button>
           </div>
         </div>
@@ -556,7 +611,7 @@ export default function GraphPage() {
 
       {/* Top-Left Compact HUD: Search + Facet Filters + View Mode */}
       <div className="pointer-events-none absolute top-3 left-3 right-3 z-20 flex flex-col items-start gap-2 md:top-3.5 md:left-4 md:right-auto">
-        <div className="pointer-events-auto flex w-full max-w-[460px] flex-wrap items-center gap-1.5 sm:flex-nowrap">
+        <div className="pointer-events-auto flex w-full max-w-[460px] flex-wrap md:max-w-[calc(100vw-520px)] lg:max-w-[460px] items-center gap-1.5 sm:flex-nowrap">
           {/* Search input with live dropdown */}
           <div ref={searchWrapRef} className="relative min-w-0 flex-1">
             <svg

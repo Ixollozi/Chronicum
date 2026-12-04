@@ -5,29 +5,39 @@ from pathlib import Path
 import structlog
 
 from app.config import PROJECT_ROOT
+from app.log_redact import install_redaction, structlog_redact_processor
 
 _configured = False
+
+
+def build_shared_processors() -> list:
+    return [
+        structlog.contextvars.merge_contextvars,
+        structlog.processors.add_log_level,
+        structlog.processors.TimeStamper(fmt="iso"),
+        structlog.processors.StackInfoRenderer(),
+        structlog.processors.format_exc_info,
+        structlog_redact_processor,
+    ]
+
+
+def build_formatter() -> structlog.stdlib.ProcessorFormatter:
+    return structlog.stdlib.ProcessorFormatter(
+        foreign_pre_chain=build_shared_processors(),
+        processors=[
+            structlog.stdlib.ProcessorFormatter.remove_processors_meta,
+            structlog.processors.JSONRenderer(),
+        ],
+    )
 
 
 def setup_logging(level: str = "INFO") -> None:
     global _configured
 
     log_level = getattr(logging, level.upper(), logging.INFO)
-    shared_processors: list = [
-        structlog.contextvars.merge_contextvars,
-        structlog.processors.add_log_level,
-        structlog.processors.TimeStamper(fmt="iso"),
-        structlog.processors.StackInfoRenderer(),
-        structlog.processors.format_exc_info,
-    ]
-
-    formatter = structlog.stdlib.ProcessorFormatter(
-        foreign_pre_chain=shared_processors,
-        processors=[
-            structlog.stdlib.ProcessorFormatter.remove_processors_meta,
-            structlog.processors.JSONRenderer(),
-        ],
-    )
+    shared_processors = build_shared_processors()
+    formatter = build_formatter()
+    install_redaction()
 
     root = logging.getLogger()
     root.handlers.clear()

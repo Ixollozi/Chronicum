@@ -17,6 +17,17 @@ class TrustResult:
         return {"score": self.score, "level": self.level, "reasons": list(self.reasons)}
 
 
+_OCR_VERIFIED_LINKS_FLOOR = 3
+_TRACKER_URL_RE = re.compile(
+    r"(?:^|[/.])(?:tglink\.io|clck\.ru)(?:[/:?]|$)|[?&](?:erid|fbclid|gclid|yclid|utm_[a-z]+)=",
+    re.I,
+)
+
+
+def _is_tracker_link(url: str) -> bool:
+    return bool(_TRACKER_URL_RE.search(url or ""))
+
+
 def trust_score(
     *,
     raw_text: str | None = None,
@@ -38,7 +49,11 @@ def trust_score(
     reasons: list[str] = []
     score = 0.55
     tools = [t for t in (tools or []) if (t or "").strip()]
-    links = list(links or [])
+    links = [
+        li if isinstance(li, dict) else {"url": li}
+        for li in (links or [])
+        if isinstance(li, (dict, str)) and (not isinstance(li, str) or li.strip())
+    ]
     dig_lines = digest_lines(digest or "")
     raw = raw_text or ""
     ctx = GroundingContext.from_raw(raw)
@@ -72,7 +87,6 @@ def trust_score(
     elif re.search(r"[A-Z][a-zA-Z0-9]{2,}", title or "") and not tools:
         score -= 0.15
         reasons.append("product_title_without_tools")
-        hard_fail = True
 
     chrome_like = [
         t
@@ -109,7 +123,18 @@ def trust_score(
         for li in links
         if "github.com/" in str((li or {}).get("url") or "").lower()
     ]
-    dead = [li for li in links if (li or {}).get("verified") == "no"]
+    # verified == "unknown" is neutral; ad/click trackers (erid, tglink, fbclid...) are not
+    # evidence either way, so a dead tracker must not count against the card.
+    dead = [
+        li
+        for li in links
+        if (li or {}).get("verified") == "no" and not _is_tracker_link(str((li or {}).get("url") or ""))
+    ]
+    verified_ok = [
+        li
+        for li in links
+        if (li or {}).get("verified") == "yes" and not _is_tracker_link(str((li or {}).get("url") or ""))
+    ]
     if dead:
         score -= 0.1
         reasons.append("dead_links")
@@ -126,6 +151,16 @@ def trust_score(
         reasons.append("thin_spoken")
 
     score = round(max(0.0, min(1.0, score)), 3)
+    ocr_card = bool(kinds & {"ocr", "caption"}) or "[OCR]" in raw
+    if (
+        not hard_fail
+        and score < 0.55
+        and ocr_card
+        and len(verified_ok) >= _OCR_VERIFIED_LINKS_FLOOR
+    ):
+        # Slide/carousel posts carry little speech; links that resolve are the real evidence.
+        score = 0.55
+        reasons.append("ocr_verified_links")
     if hard_fail or score < 0.55:
         level = "weak"
     elif score >= 0.82 and not hard_fail:

@@ -12,6 +12,8 @@ import {
   formatShortDate,
 } from "@/components/MaterialRow";
 import { client, isAuthError, type MaterialListItem } from "@/lib/api";
+import { formatMaterialError } from "@/lib/errorFormat";
+import { sanitizeExternalUrl } from "@/lib/security";
 
 const STATUSES = [
   { value: "", label: "Все" },
@@ -521,7 +523,7 @@ export default function ArchivePage() {
 
       {error && (
         <p className="mb-3 rounded-[var(--radius-md)] border border-[color-mix(in_srgb,var(--warn)_40%,transparent)] bg-[color-mix(in_srgb,var(--warn)_10%,transparent)] px-4 py-3 text-sm text-[var(--warn)]">
-          {error}
+          {formatMaterialError(error)?.summary || error}
         </p>
       )}
 
@@ -734,16 +736,19 @@ export default function ArchivePage() {
                   {retryingId === activeItem.id ? "Повторяю…" : "Повторить"}
                 </button>
               )}
-              {activeItem.source_url && (
-                <a
-                  href={activeItem.source_url}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="archive-sheet-btn"
-                >
-                  Источник ↗
-                </a>
-              )}
+              {(() => {
+                const safeSourceUrl = sanitizeExternalUrl(activeItem.source_url);
+                return safeSourceUrl ? (
+                  <a
+                    href={safeSourceUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="archive-sheet-btn"
+                  >
+                    Источник ↗
+                  </a>
+                ) : null;
+              })()}
               <button
                 type="button"
                 className="archive-sheet-btn"

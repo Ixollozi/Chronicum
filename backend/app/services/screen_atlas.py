@@ -14,6 +14,7 @@ from app.logging_setup import get_logger
 from app.services.media import (
     detect_scene_timestamps,
     extract_frame_at,
+    has_video_stream,
     probe_duration_seconds,
     score_frame_file,
 )
@@ -303,6 +304,12 @@ async def build_screen_atlas(
     )
 
     dur = float(duration or 0) or await probe_duration_seconds(vpath)
+    if Path(vpath).suffix.lower() in {".mp3", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".flac"}:
+        log.info("screen_atlas_skipped_audio_only", path=vpath)
+        return []
+    if await has_video_stream(vpath) is False:
+        log.info("screen_atlas_skipped_no_video_stream", path=vpath)
+        return []
     every, max_frames = atlas_sampling(duration=dur, source_type=source_type)
     out = Path(out_dir)
     if out.exists():

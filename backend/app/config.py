@@ -48,7 +48,12 @@ class Settings(BaseSettings):
     atlas_scene_threshold: float = 0.28
     ocr_concurrency: int = 3
     embedding_provider: str = "auto"  # auto | google | local | off
-    google_embedding_model: str = "text-embedding-004"
+    google_embedding_model: str = "gemini-embedding-001"
+    google_embedding_dim: int = 768
+    # Cosine floors for semantic candidates. Gemini vectors sit higher than local-hash:
+    # on-topic 0.69-0.78, off-topic up to ~0.58 (measured on the real library).
+    semantic_min_sim_google: float = 0.65
+    semantic_min_sim_local: float = 0.24
     groq_vision_model: str = "meta-llama/llama-4-maverick-17b-128e-instruct"
     google_ai_api_key: str = ""
     google_ai_model: str = "gemini-flash-lite-latest"
@@ -60,6 +65,14 @@ class Settings(BaseSettings):
     job_concurrency: int = 6
     # Cap among those for heavy media (youtube/instagram/tiktok/video).
     video_concurrency: int = 3
+    # Paced batch intake queue (anti-429 backpressure for multi-item pastes).
+    batch_concurrency: int = 2
+    batch_delay_sec: float = 3.0
+    batch_instagram_delay_sec: float = 8.0
+    batch_stagger_sec: float = 2.0
+    batch_rate_limit_retries: int = 2
+    batch_rate_limit_wait_sec: float = 45.0
+    batch_max_consecutive_rate_limits: int = 3
     arq_max_jobs: int = 4
     max_api_retries: int = 3
 
@@ -87,9 +100,54 @@ class Settings(BaseSettings):
 
     google_client_id: str = ""
     google_client_secret: str = ""
-    google_redirect_uri: str = "http://127.0.0.1:8010/api/auth/google/callback"
+    google_redirect_uri: str = "http://127.0.0.1:3000/api/auth/google/callback"
+    # Optional comma-separated additional allowed Google OAuth callback URIs
+    # (e.g. localhost/127.0.0.1 on :3000 + legacy :8010 during transition).
+    google_redirect_uris: str = ""
     jwt_secret: str = "chronicum-dev-jwt-secret-change-me-32b"
     jwt_ttl_days: int = 30
+    # OAuth login CSRF: the `state` sent to Google must come back in the browser's cookie.
+    oauth_state_check: bool = True
+
+    # --- Password auth, registration & per-user quotas -----------------------------------
+    app_env: str = "development"
+    dev_auto_login_owner: bool = False
+    password_auth_enabled: bool = True
+    registration_open: bool = True
+    owner_email: str = ""
+    # Per-IP and per-username sliding-window limits on auth endpoints (per minute)
+    auth_login_rate_per_min: int = 12
+    auth_login_user_rate_per_min: int = 8
+    auth_register_rate_per_min: int = 5
+    auth_recovery_rate_per_min: int = 6
+    # Consecutive failed login / recovery attempts before temporary account lockout
+    auth_lockout_max_failures: int = 5
+    auth_lockout_duration_minutes: int = 15
+    # Daily quotas for non-owner users (LLM calls use owner's API keys)
+    user_daily_materials_limit: int = 20
+    user_daily_llm_calls_limit: int = 60
+    user_daily_upload_mb: int = 100
+    user_max_upload_mb: int = 25
+
+    # --- HTTP hardening -------------------------------------------------------------------
+    # /docs, /redoc, /openapi.json are off unless explicitly enabled (local dev only).
+    api_docs_enabled: bool = False
+    rate_limit_enabled: bool = True
+    # Requests per minute per client IP and bucket.
+    rate_limit_auth_per_min: int = 20
+    rate_limit_ingest_per_min: int = 30
+    rate_limit_heavy_per_min: int = 30
+    rate_limit_api_per_min: int = 600
+    # Brute force: this many *distinct* rejected tokens from one IP in 10 min -> lockout.
+    auth_fail_distinct_tokens: int = 10
+    auth_lockout_minutes: int = 15
+    # Non-upload request bodies (JSON, pastes); uploads use max_upload_mb.
+    max_request_body_mb: int = 10
+    # Use X-Forwarded-For for the client IP (only behind a trusted reverse proxy).
+    trust_proxy_headers: bool = False
+    # Send Strict-Transport-Security even when the request itself arrived over plain http
+    # (TLS terminated at a proxy).
+    security_hsts: bool = False
 
     @field_validator("ai_provider", "transcribe_provider", "embedding_provider")
     @classmethod
@@ -106,11 +164,30 @@ class Settings(BaseSettings):
 
     @property
     def cors_origin_list(self) -> list[str]:
-        return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
+        """Explicit origins only: a wildcard with credentials would let any site call the API."""
+        origins = [o.strip().rstrip("/") for o in self.cors_origins.split(",") if o.strip()]
+        origins = [o for o in origins if o != "*" and o.startswith(("http://", "https://"))]
+        web = (self.web_origin or "").strip().rstrip("/")
+        if web and web.startswith(("http://", "https://")) and web not in origins:
+            origins.append(web)
+        return origins
 
     @property
     def google_oauth_ready(self) -> bool:
         return bool(self.google_client_id.strip() and self.google_client_secret.strip())
+
+    @property
+    def google_redirect_uri_list(self) -> list[str]:
+        """Allowed Google OAuth redirect URIs (primary first, deduplicated)."""
+        uris: list[str] = []
+        primary = (self.google_redirect_uri or "").strip()
+        if primary and primary.startswith(("http://", "https://")):
+            uris.append(primary)
+        for raw in (self.google_redirect_uris or "").split(","):
+            u = raw.strip()
+            if u and u.startswith(("http://", "https://")) and u not in uris:
+                uris.append(u)
+        return uris
 
     @property
     def telegram_ready(self) -> bool:
@@ -170,6 +247,20 @@ class Settings(BaseSettings):
             warnings.append(
                 "TELEGRAM_OWNER_ID=0 — set your Telegram user ID to restrict bot access."
             )
+        if self.google_oauth_ready and (
+            self.jwt_secret.strip() in {"", "chronicum-dev-jwt-secret-change-me-32b"} or len(self.jwt_secret) < 32
+        ):
+            warnings.append(
+                "JWT_SECRET is the default or shorter than 32 chars — anyone who knows it can mint sessions; set a long random value."
+            )
+        if "*" in [o.strip() for o in self.cors_origins.split(",")]:
+            warnings.append("CORS_ORIGINS contains '*' — ignored; list the web origins explicitly.")
+        if not self.rate_limit_enabled:
+            warnings.append("RATE_LIMIT_ENABLED=false — API endpoints are not rate limited.")
+        if self.dev_auto_login_owner:
+            warnings.append(
+                "DEV_AUTO_LOGIN_OWNER=true — loopback/LAN requests auto-login as owner without password or Google. Disable outside local dev."
+            )
         return warnings
 
     def validate_security_posture(self) -> None:
@@ -179,6 +270,12 @@ class Settings(BaseSettings):
         if self.is_default_web_token:
             raise RuntimeError(
                 "ALLOW_PLACEHOLDER_SECRETS=false requires a non-default WEB_API_TOKEN."
+            )
+        if self.google_oauth_ready and (
+            self.jwt_secret.strip() == "chronicum-dev-jwt-secret-change-me-32b" or len(self.jwt_secret) < 32
+        ):
+            raise RuntimeError(
+                "ALLOW_PLACEHOLDER_SECRETS=false with Google OAuth requires JWT_SECRET of 32+ random chars."
             )
 
 

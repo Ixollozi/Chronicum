@@ -569,3 +569,77 @@ async def test_very_large_category_breaks_old_max_k_ceiling(tmp_path: Path):
     finally:
         await engine.dispose()
 
+
+def test_prepare_vectors_skips_local_embed_when_dense_uniform(monkeypatch):
+    from app.services import graph as graph_svc
+
+    calls: list[str] = []
+
+    def _spy_local_embed(text: str):
+        calls.append(text)
+        return local_embed_text(text)
+
+    monkeypatch.setattr(graph_svc, "local_embed_text", _spy_local_embed)
+
+    dense_inputs = [
+        ("m1", {"model": "google:gemini-embedding-001@768", "vec": [1.0, 0.0, 0.0]}, "alpha text"),
+        ("m2", {"model": "google:gemini-embedding-001@768", "vec": [0.9, 0.1, 0.0]}, "beta text"),
+    ]
+    vec_by_mid, local_by_mid = graph_svc._prepare_vectors(dense_inputs)
+    assert len(vec_by_mid) == 2
+    assert local_by_mid == {}
+    assert calls == []
+
+    # Mixed models/missing embedding still computes local fallback cleanly
+    mixed_inputs = [
+        ("m1", {"model": "google:gemini-embedding-001@768", "vec": [1.0, 0.0, 0.0]}, "alpha text"),
+        ("m2", None, "beta text"),
+    ]
+    vec_mixed, local_mixed = graph_svc._prepare_vectors(mixed_inputs)
+    assert set(vec_mixed.keys()) == {"m1", "m2"}
+    assert set(local_mixed.keys()) == {"m1", "m2"}
+    assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_build_graph_singleflight_coalesces_concurrent_requests(tmp_path: Path, monkeypatch):
+    import asyncio
+    from app.services import graph as graph_svc
+
+    engine, Session = await _make_session_factory(tmp_path, "atlas_singleflight.db")
+    try:
+        async with Session() as s:
+            m = Material(
+                source_type="note",
+                title="Singleflight graph test",
+                summary="Verifies concurrent cold graph calls share one build",
+                usefulness_score=8,
+                processing_status=ProcessingStatus.DONE.value,
+                embedding={"model": "google:gemini-embedding-001@768", "vec": [0.6, 0.8, 0.0]},
+            )
+            s.add(m)
+            await s.commit()
+
+        build_calls = 0
+        orig_uncached = graph_svc._build_graph_uncached
+
+        async def _slow_uncached(*args, **kwargs):
+            nonlocal build_calls
+            build_calls += 1
+            await asyncio.sleep(0.05)
+            return await orig_uncached(*args, **kwargs)
+
+        monkeypatch.setattr(graph_svc, "_build_graph_uncached", _slow_uncached)
+        invalidate_graph_cache()
+
+        async def _call():
+            async with Session() as sess:
+                return await build_graph(sess, include_semantic=True)
+
+        results = await asyncio.gather(*[_call() for _ in range(5)])
+        assert build_calls == 1
+        assert all(r["meta"]["total_materials"] == 1 for r in results)
+    finally:
+        await engine.dispose()
+
+

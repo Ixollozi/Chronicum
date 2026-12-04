@@ -11,33 +11,40 @@ from app.config import get_settings
 from app.logging_setup import get_logger
 from app.models import Material
 from app.services.key_pool import acquire_keys, mark_key_result
+from app.services.quotas import llm_user_scope
 
 log = get_logger(__name__)
 
 
 async def build_opinion(session: AsyncSession, material: Material) -> Material:
-    keys = await acquire_keys(session, "google")
-    if not keys:
-        raise ValueError("Добавь Gemini (Google) ключ в Настройках — мнение требует Google Search grounding")
+    mat_uid = getattr(material, "user_id", None)
+    with llm_user_scope(mat_uid):
+        keys = await acquire_keys(
+            session, "google", user_id=mat_uid, charge_quota=True
+        )
+        if not keys:
+            raise ValueError("Добавь Gemini (Google) ключ в Настройках — мнение требует Google Search grounding")
 
     settings = get_settings()
+    ctx_lines = [f"Заголовок: {material.title} ({material.source_type})"]
+    if material.source_url:
+        ctx_lines.append(f"URL: {material.source_url}")
+    if material.main_idea:
+        ctx_lines.append(f"Идея: {material.main_idea}")
+    body_summary = (material.digest or material.summary or "").strip()
+    if body_summary:
+        ctx_lines.append(f"Выжимка:\n{body_summary[:800]}")
+    if material.usefulness_score is not None:
+        ctx_lines.append(f"Оценка: {material.usefulness_score}/10 — {(material.usefulness_reason or '')[:200]}")
+    if material.key_ideas:
+        ideas = "; ".join(str(x).strip() for x in material.key_ideas[:5] if str(x).strip())
+        if ideas:
+            ctx_lines.append(f"Тезисы: {ideas[:400]}")
+
     prompt = (
-        "Ты независимый аналитик. У тебя есть материал из личной базы знаний. "
-        "Используй поиск в интернете, чтобы сверить факты и дать своё мнение.\n\n"
-        f"Заголовок: {material.title}\n"
-        f"Тип: {material.source_type}\n"
-        f"URL: {material.source_url or '—'}\n"
-        f"Выжимка: {material.digest or material.summary or ''}\n"
-        f"Главная идея: {material.main_idea or ''}\n"
-        f"Оценка в базе: {material.usefulness_score}/10 — {material.usefulness_reason or ''}\n"
-        f"Ключевые идеи: {material.key_ideas or []}\n\n"
-        "Структура ответа (на русском, Markdown — ## заголовки, списки, при коде — fenced blocks с языком):\n"
-        "1) Короткий вердикт\n"
-        "2) Что подтверждается извне\n"
-        "3) С чем стоит быть осторожнее\n"
-        "4) Кому это полезно\n"
-        "5) Итоговое мнение\n"
-        "В конце перечисли найденные источники ссылками, если есть."
+        "Независимый аналитик. Сверь факты через поиск и дай сжатое мнение (Markdown, русский, ## заголовки):\n"
+        "1) Вердикт 2) Подтверждено извне 3) Ограничения/риски 4) Кому полезно 5) Итог + ссылки на источники.\n\n"
+        + "\n".join(ctx_lines)
     )
 
     last_err: Exception | None = None
@@ -85,7 +92,7 @@ def _gemini_grounded(api_key: str, model_name: str, prompt: str) -> tuple[str, l
             except Exception:
                 model = genai.GenerativeModel(model_name=model_name)
 
-        resp = model.generate_content(prompt)
+        resp = model.generate_content(prompt, generation_config={"max_output_tokens": 1400})
     text = (getattr(resp, "text", None) or "").strip()
     sources: list[str] = []
 

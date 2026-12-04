@@ -29,11 +29,13 @@ if (-not $env:STORAGE_PATH -or $env:STORAGE_PATH -match "^\./") {
 }
 
 # Chronicum lite API is :8010 (avoid clashing with other local apps on :8000).
-# Force web client URL even if shell inherited NEXT_PUBLIC_API_URL=...:8000.
+# Preserve NEXT_PUBLIC_API_URL from .env (e.g. LAN/nip.io host); only default when unset or stale :8000.
 $env:CHRONICUM_API_PORT = if ($env:CHRONICUM_API_PORT) { $env:CHRONICUM_API_PORT } else { "8010" }
 $apiBase = "http://127.0.0.1:$($env:CHRONICUM_API_PORT)"
-$env:NEXT_PUBLIC_API_URL = $apiBase
-if (-not $env:CHRONICUM_API_URL -or $env:CHRONICUM_API_URL -match ":8000") {
+if (-not $env:NEXT_PUBLIC_API_URL -or $env:NEXT_PUBLIC_API_URL -match ":8000(/|$)") {
+    $env:NEXT_PUBLIC_API_URL = $apiBase
+}
+if (-not $env:CHRONICUM_API_URL -or $env:CHRONICUM_API_URL -match ":8000(/|$)") {
     $env:CHRONICUM_API_URL = $apiBase
 }
 

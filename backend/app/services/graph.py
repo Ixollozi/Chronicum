@@ -14,14 +14,13 @@ from urllib.parse import urlparse
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import defer, selectinload
 
 from app.models import Material, MaterialTag, ProcessingStatus, TagStatus
 from app.search.embeddings import (
     LOCAL_EMBED_MODEL,
     cosine_similarity,
     local_embed_text,
-    material_embedding_text,
 )
 from app.services.graph_atlas import (
     AtlasItem,
@@ -55,8 +54,10 @@ _MAX_LINK_CANDIDATES_PER_MAT = 1
 _MAX_LINK_DOMAIN_DF = 12
 
 _DEFAULT_GRAPH_LIMIT = 1500
-_GRAPH_CACHE_TTL_SECONDS = 30.0
+_GRAPH_CACHE_TTL_SECONDS = 180.0
 _graph_cache: dict[tuple, tuple[float, dict]] = {}
+_graph_inflight: dict[tuple, asyncio.Future[dict]] = {}
+_graph_cache_gen = 0
 
 # Generic hosting/social/platform domains that must NOT glue unrelated materials together
 _SKIP_LINK_HOSTS: frozenset[str] = frozenset(
@@ -137,7 +138,10 @@ _GENERIC_TOOL_KEYS: frozenset[str] = frozenset(
 
 
 def invalidate_graph_cache() -> None:
+    global _graph_cache_gen
+    _graph_cache_gen += 1
     _graph_cache.clear()
+    _graph_inflight.clear()
 
 
 def _cache_key(
@@ -510,12 +514,34 @@ def _compute_link_candidates(link_materials: dict[str, set[str]]) -> list[dict[s
     return out
 
 
+def _graph_embedding_text(m: Material) -> str:
+    """Lightweight embedding text built strictly from eagerly loaded Material columns."""
+    parts: list[str] = []
+    if m.title:
+        parts.append(m.title)
+    if m.summary:
+        parts.append(m.summary)
+    if getattr(m, "main_idea", None):
+        parts.append(m.main_idea)
+    if m.category and getattr(m.category, "name", None):
+        parts.append(m.category.name)
+    for field in (m.tools or [], m.technologies or []):
+        if isinstance(field, list) and field:
+            parts.append(" ".join(str(x) for x in field if x))
+    if m.tags:
+        tag_names = [mt.tag.name for mt in m.tags if getattr(mt, "tag", None) is not None]
+        if tag_names:
+            parts.append(" ".join(tag_names))
+    return "\n".join(p.strip() for p in parts if p and p.strip())[:4000]
+
+
 def _prepare_vectors(
     mat_inputs: list[tuple[str, dict | None, str]],
 ) -> tuple[dict[str, tuple[str, list[float]]], dict[str, list[float]]]:
-    """Extract normalized vectors per material + local fallback vectors."""
+    """Extract stored vectors per material and compute local fallback vectors only when needed."""
     vec_by_mid: dict[str, tuple[str, list[float]]] = {}
     local_by_mid: dict[str, list[float]] = {}
+    non_local_texts: list[tuple[str, str]] = []
     for mid, emb, emb_text in mat_inputs:
         if isinstance(emb, dict) and emb.get("model") and isinstance(emb.get("vec"), list) and emb["vec"]:
             model_name = str(emb["model"])
@@ -523,14 +549,22 @@ def _prepare_vectors(
             if model_name == LOCAL_EMBED_MODEL:
                 local_by_mid[mid] = emb["vec"]
             elif emb_text:
-                lv = local_embed_text(emb_text)
-                if lv:
-                    local_by_mid[mid] = lv
+                non_local_texts.append((mid, emb_text))
         elif emb_text:
             lv = local_embed_text(emb_text)
             if lv:
                 vec_by_mid[mid] = (LOCAL_EMBED_MODEL, lv)
                 local_by_mid[mid] = lv
+
+    # Compute local fallback vectors for dense embeddings only when multiple models/dims coexist.
+    if non_local_texts and len(vec_by_mid) > 1:
+        models = {model for model, _ in vec_by_mid.values()}
+        dims = {len(vec) for _, vec in vec_by_mid.values()}
+        if len(models) > 1 or len(dims) > 1:
+            for mid, emb_text in non_local_texts:
+                lv = local_embed_text(emb_text)
+                if lv:
+                    local_by_mid[mid] = lv
     return vec_by_mid, local_by_mid
 
 
@@ -714,6 +748,61 @@ async def build_graph(
     if cached and (now - cached[0]) < _GRAPH_CACHE_TTL_SECONDS:
         return cached[1]
 
+    loop = asyncio.get_running_loop()
+    inflight = _graph_inflight.get(ckey)
+    if inflight is not None and not inflight.done() and inflight.get_loop() is loop:
+        return await asyncio.shield(inflight)
+
+    fut: asyncio.Future[dict] = loop.create_future()
+    _graph_inflight[ckey] = fut
+    start_gen = _graph_cache_gen
+    try:
+        payload = await _build_graph_uncached(
+            session,
+            limit=limit,
+            include_semantic=include_semantic,
+            user_id=user_id,
+            scope_user=scope_user,
+            category=category,
+            tag=tag,
+            tool=tool,
+            q=q,
+            min_score=min_score,
+            source_type=source_type,
+        )
+        if _graph_cache_gen == start_gen:
+            _graph_cache[ckey] = (time.monotonic(), payload)
+        if not fut.done():
+            fut.set_result(payload)
+        return payload
+    except asyncio.CancelledError:
+        if not fut.done():
+            fut.cancel()
+        raise
+    except Exception as exc:
+        if not fut.done():
+            fut.set_exception(exc)
+            fut.exception()
+        raise
+    finally:
+        if _graph_inflight.get(ckey) is fut:
+            _graph_inflight.pop(ckey, None)
+
+
+async def _build_graph_uncached(
+    session: AsyncSession,
+    *,
+    limit: int = _DEFAULT_GRAPH_LIMIT,
+    include_semantic: bool = True,
+    user_id: str | None = None,
+    scope_user: bool = False,
+    category: str | None = None,
+    tag: str | None = None,
+    tool: str | None = None,
+    q: str | None = None,
+    min_score: int | None = None,
+    source_type: str | None = None,
+) -> dict:
     where = [
         Material.processing_status.in_(
             [
@@ -725,13 +814,28 @@ async def build_graph(
     ]
     if scope_user:
         where.append(Material.user_id == user_id if user_id else Material.user_id.is_(None))
+    load_options: list[Any] = [
+        defer(Material.raw_text),
+        defer(Material.digest),
+        defer(Material.detailed_explanation),
+        defer(Material.key_moments),
+        defer(Material.objective_evaluation),
+        defer(Material.ai_opinion),
+        defer(Material.ai_opinion_sources),
+        defer(Material.key_ideas),
+        defer(Material.practical_takeaways),
+        defer(Material.code_blocks),
+        defer(Material.usefulness_reason),
+        defer(Material.error_message),
+        selectinload(Material.category),
+        selectinload(Material.tags).selectinload(MaterialTag.tag),
+    ]
+    if not include_semantic:
+        load_options.append(defer(Material.embedding))
     all_rows = (
         await session.execute(
             select(Material)
-            .options(
-                selectinload(Material.category),
-                selectinload(Material.tags).selectinload(MaterialTag.tag),
-            )
+            .options(*load_options)
             .where(*where)
             .order_by(Material.created_at.desc())
             .limit(limit)
@@ -804,7 +908,7 @@ async def build_graph(
     # Fast light mode (used by homepage search autocomplete): skip semantic/clustering/layout
     if not include_semantic:
         nodes = list(nodes_by_id.values())
-        payload = {
+        return {
             "clusters": [],
             "nodes": nodes,
             "edges": [],
@@ -823,8 +927,6 @@ async def build_graph(
                 "facets": facets,
             },
         }
-        _graph_cache[ckey] = (time.monotonic(), payload)
-        return payload
 
     # Client links ONLY via explicit confirmed MaterialClientLink records
     client_links: dict[str, list[str]] = defaultdict(list)
@@ -876,7 +978,7 @@ async def build_graph(
 
     # Heavy math (embeddings, cosine similarity, spherical k-means, 16:9 layout) off the event loop
     mat_inputs: list[tuple[str, dict | None, str]] = [
-        (m.id, getattr(m, "embedding", None), material_embedding_text(m))
+        (m.id, getattr(m, "embedding", None), _graph_embedding_text(m))
         for m in rows
     ]
 
@@ -894,12 +996,21 @@ async def build_graph(
             max_degree=_MAX_MATERIAL_DEGREE,
         )
 
+        # Use stored dense vectors directly when uniform; fall back to local vectors when mixed models/dims exist.
+        vec_models = {model for model, _ in vec_by_mid.values()}
+        vec_dims = {len(vec) for _, vec in vec_by_mid.values()}
+        mixed_vectors = len(vec_models) > 1 or len(vec_dims) > 1
+
         # Build AtlasItem list for clustering & 2D layout
         atlas_items: list[AtlasItem] = []
         items_by_id: dict[str, AtlasItem] = {}
         for m in rows:
             node = nodes_by_id[m.id]
-            vec = local_by_mid.get(m.id) or (vec_by_mid[m.id][1] if m.id in vec_by_mid else [])
+            vec = (
+                local_by_mid.get(m.id)
+                if (mixed_vectors and m.id in local_by_mid)
+                else (vec_by_mid[m.id][1] if m.id in vec_by_mid else [])
+            )
             it = AtlasItem(
                 id=m.id,
                 title=node["title"],
@@ -967,7 +1078,7 @@ async def build_graph(
     max_deg = max(mat_degrees) if mat_degrees else 0
     med_deg = round(float(statistics.median(mat_degrees)), 2) if mat_degrees else 0.0
 
-    payload = {
+    return {
         "clusters": clusters_out,
         "nodes": nodes_out,
         "edges": all_edges,
@@ -986,5 +1097,3 @@ async def build_graph(
             "facets": facets,
         },
     }
-    _graph_cache[ckey] = (time.monotonic(), payload)
-    return payload

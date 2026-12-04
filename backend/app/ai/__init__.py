@@ -13,136 +13,31 @@ from app.logging_setup import get_logger
 
 log = get_logger(__name__)
 
-CARD_JSON_SCHEMA_HINT = """
-Return ONLY valid JSON (no markdown fences) with this exact shape:
-{
-  "title": "string",
-  "summary": "2-3 sentences: context + hook + CTA if any. Do NOT enumerate every step.",
-  "main_idea": "1 thesis why this is worth saving — NOT a copy of the step list",
-  "digest": "3-7 actionable bullets as one string with newlines; bullets name concrete tools/sites ONLY when literally present in the material or SCREEN RESOURCES; never add a tool just to fill a bullet; max ~800 chars",
-  "key_ideas": ["2-4 abstract principles — MUST NOT paraphrase digest bullets"],
-  "practical_takeaways": ["do X via Y — each item names a concrete tool/service"],
-  "tools": ["named tools/apps from speech OR screen"],
-  "technologies": ["..."],
-  "links": [{"url": "https://...", "title": "short Russian label", "source": "llm"}],
-  "code_blocks": [{"title": "short Russian label", "language": "python|javascript|bash|css|sql|text", "code": "light runnable snippet"}],
-  "category": "EXACT name from Existing categories only, or \"\" if none fit. NEVER invent / force a mismatched category (e.g. do not pick Маркетинг for unrelated banter)",
-  "tags": ["2-6 tags; REUSE existing approved tags verbatim when they fit; avoid near-duplicates; skip fluff tags for empty/noise content"],
-  "usefulness_signals": {
-    "actionability": 1-5,
-    "novelty": 1-5,
-    "specificity": 1-5,
-    "reuse_likelihood": 1-5,
-    "personal_fit": 1-5
-  },
-  "usefulness_score": 1-10,
-  "usefulness_reason": "Must mention personal_fit vs profile (what matched / missed) + weakest quality signal"
-}
-
-FIELD ROLES (anti-duplication — critical):
-- main_idea ≠ summary ≠ digest. Each field has a distinct job above.
-- key_ideas = principles (\"B-roll must match speech\"), NOT repeating \"Шаг 1… Шаг 2…\".
-- If SCREEN RESOURCES lists brands, put them in tools and mention ≥2 in digest.
-- Listicle / \"N tips\" without unique numbers/playbook → actionability ≤ 3.
-- End-of-video CTA (Telegram / subscribe / channel promo) is NOT a listicle item — do not put CTA into tools, links, or digest bullets as another \"project\".
-- Shallow promo listicle (many names, no procedure) → keep actionability ≤ 3; expect calibrated score around 6–7, never 8+.
-- links: ONLY URLs literally present in speech/OCR/caption/screen text (character-for-character as seen/heard). NEVER construct a URL from a brand name, never add «well-known official pages» (no claude.ai / notion.so / reddit.com unless that exact URL is in the material). If a repo/site is only NAMED («ссылку пришлю в комментариях», «выложил на гитхабе»), links stays EMPTY — put the product in tools instead; the system resolves its repo online and verifies it server-side. NEVER guess owner/repo («github.com/someuser/...») yourself. title in Russian. Do NOT put brand names without URLs here — those belong in tools.
-- tools: ONLY real software/products the viewer would open, install or run, and that are literally named in speech/OCR/caption. NEVER copy OCR gibberish — Latinized-Russian nonsense tokens («MupyioTcyHaoc», «FalCup», «TenbHblenpewMyuec») are OCR noise, not product names. Content platforms used as placement channels (Reddit, Wikipedia, Хабр, DTF) are NOT tools — describe them in digest instead. Max 8 tools.
-- NEGATION: a tool presented as rejected/replaced/crossed-out («не открывая After Effects», «not one frame in After Effects», «вместо X») is an ANTI-example — do NOT put it in tools; you may mention «без X» in digest.
-- Do NOT invent secondary workflows absent from speech/OCR (e.g. «use Claude to rewrite scripts») — only tools actually shown or spoken. Every digest bullet must be traceable to a specific speech line / OCR text / caption — no added editors, libraries, sites or steps (no Notion, p5.js, Three.js, CapCut unless literally named).
-- Do NOT invent model versions, numbers or CTAs not in the material («Claude Opus 5.5» only if literally said/shown; no generic «подписывайтесь» closers in summary unless the author says it).
-- If SCREEN RESOURCES names a scanner/product (SkillSpector, Rybbit, …), that product MUST appear in tools; logo-only OCR brands that never appear in speech should NOT dominate tools/digest.
-- code_blocks: ONLY when the material includes or clearly dictates copy-pasteable light code (CSS/JS/Python/bash/SQL snippets, short functions, commands). Keep each block ≤ ~40 lines. language must match content. Empty [] when there is no code. Do NOT invent full apps or tutorials not in the source.
-
-QUALITY RUBRIC (rate the 4 quality signals independently of the person):
-3 = typical ok industry tip. usefulness_score is recalibrated server-side from signals + personal_fit.
-1–2 quality: noise / empty motivation
-3–4: vague tips, little to execute
-5–6: DEFAULT for solid material worth saving
-7: strong reusable playbook
-8+: rare — needs actionability≥4 AND reuse≥4; almost never 9–10
-
-PERSONAL_FIT (1–5) — score for THIS profile only:
-1 — anti-focus / irrelevant to role & priorities
-2 — weakly related, not useful for current goals
-3 — neutral OR profile not set
-4 — clearly on-focus / helps a stated goal or priority
-5 — directly serves current priorities + focuses (high leverage for them)
+CARD_JSON_SCHEMA_HINT = """Return ONLY valid JSON (no markdown fences):
+{"title":"string","summary":"2-3 factual sentences (what it is/does); NO CTA/promo («напиши в комментариях», «попробуй»), NO step list","main_idea":"1 thesis why worth saving","digest":"3-7 actionable bullets (\\n), ≤800 chars, tools/sites ONLY if in source","key_ideas":["2-4 principles ≠ digest"],"practical_takeaways":["do X via Y with concrete tool"],"tools":["≤8 real apps verbatim from source"],"technologies":["..."],"links":[{"url":"https://...","title":"RU label","source":"llm"}],"code_blocks":[{"title":"RU label","language":"python|javascript|bash|css|sql|text","code":"≤40 lines from source"}],"category":"EXACT match or \"\"","tags":["2-5 specific topic/tool tags from THIS text"],"usefulness_signals":{"actionability":1,"novelty":1,"specificity":1,"reuse_likelihood":1,"personal_fit":1},"usefulness_score":5,"usefulness_reason":"profile fit + weakest signal"}
 
 Rules:
-- First rate quality signals honestly; then personal_fit from focuses / anti_focuses / priorities / horizon.
-- If profile is not set → personal_fit MUST be 3.
-- On-focus niche material: do NOT punish novelty just because "everyone knows it" if it helps their priorities.
-- Off-focus masterpiece: quality may be high, but personal_fit 1–2.
-- If horizon is immediate and fit≥4, lean reuse_likelihood higher when they can apply this week.
-- Most content land around 5–6 after calibration. Do NOT default quality signals to 4–5.
-""".strip()
+- Anti-dup: main_idea ≠ summary ≠ digest ≠ key_ideas.
+- Grounding: ONLY facts, tools, numbers, versions, code from text/OCR/SCREEN RESOURCES. Never invent workflows/numbers.
+- Links: verbatim URLs only; never guess github.com/owner/repo; named-only → tools, links=[].
+- Tools: real software verbatim (no people «Имя Фамилия», roles, UI labels, ASR/OCR gibberish, content channels Reddit/Wikipedia/Habr/DTF, or negated «вместо X / без X»). Cite ≥2 SCREEN RESOURCES in digest when relevant.
+- CTA (comment keyword/DM/subscribe/«попробуй по ссылке») FORBIDDEN in summary, tools, links, digest. code_blocks=[] if no real code/CLI.
+- Tags: specific to THIS material; reuse approved ONLY if central to topic; no meta filler (reference/reels unless about Reels).
+- Quality (1–5 signals, 1–10 score): 1–2 noise, 3–4 vague, 5–6 default solid, 7 strong playbook, 8+ rare (actionability≥4 & reuse≥4); shallow listicle/promo → actionability≤3.
+- personal_fit (1–5): 1 anti-focus, 2 weak, 3 neutral/no profile, 4 on-focus, 5 high leverage; on-focus niche ≠ low novelty; immediate horizon + fit≥4 boosts reuse.""".strip()
 
-TASK_JSON_SCHEMA_HINT = """
-Return ONLY valid JSON (no markdown fences) with this exact shape — SAME keys as a knowledge card, but field meanings for a TASK:
-{
-  "title": "short imperative action (глагол + объект)",
-  "summary": "что считается ГОТОВО — критерий результата в 1–2 предложениях",
-  "main_idea": "следующий конкретный шаг (один)",
-  "digest": "чеклист 3–6 строк (каждая — действие)",
-  "key_ideas": ["шаги / подзадачи по порядку"],
-  "practical_takeaways": ["блокеры, риски, дедлайн/когда сделать — если упомянуто"],
-  "tools": ["инструменты если нужны для задачи"],
-  "technologies": [],
-  "links": [],
-  "code_blocks": [],
-  "category": "EXACT name from Existing categories only, or \"\"",
-  "tags": ["2–5 tags"],
-  "usefulness_signals": {
-    "actionability": 1-5,
-    "novelty": 1-5,
-    "specificity": 1-5,
-    "reuse_likelihood": 1-5,
-    "personal_fit": 1-5
-  },
-  "usefulness_score": 1-10,
-  "usefulness_reason": "почему эта задача важна / срочна относительно профиля"
-}
+PREVIEW_CARD_JSON_SCHEMA_HINT = """Return ONLY valid JSON (no markdown fences) for a fast relevance preview:
+{"title":"string","summary":"2 factual sentences, no CTA","main_idea":"1 thesis","digest":"2-4 short bullets (\\n)","key_ideas":["1-2 principles"],"practical_takeaways":["1-2 concrete steps or []"],"tools":["≤6 real apps literally in text"],"technologies":["..."],"links":[{"url":"https://...","title":"RU label","source":"llm"}],"code_blocks":[],"category":"EXACT match from categories or \"\"","tags":["2-4 specific tags from THIS text"],"usefulness_signals":{"actionability":1,"novelty":1,"specificity":1,"reuse_likelihood":1,"personal_fit":1},"usefulness_score":5,"usefulness_reason":"profile fit + weakest signal"}
 
-Rules:
-- Do NOT invent fake "key principles" — key_ideas are executable steps.
-- Empty tools/technologies/links/code_blocks when not needed.
-- If input is vague, still produce a concrete next_step in main_idea and askable blockers in practical_takeaways.
-- Respond in Russian when the input is Russian.
-""".strip()
+Rules: ONLY facts/tools/verbatim URLs from source; no invented URLs/workflows/CTAs; no people names or ASR/OCR gibberish; never copy unrelated tags; 5–6 = default solid, 8+ rare; personal_fit=3 if no profile.""".strip()
 
-RULE_JSON_SCHEMA_HINT = """
-Return ONLY valid JSON (no markdown fences) with this exact shape — SAME keys as a knowledge card, but field meanings for a RULE:
-{
-  "title": "короткое имя правила",
-  "summary": "когда применять (контекст / триггер)",
-  "main_idea": "формулировка правила — одна чёткая норма",
-  "digest": "1–3 строки: правило + когда включать",
-  "key_ideas": ["примеры правильного применения"],
-  "practical_takeaways": ["антипримеры / чего НЕ делать"],
-  "tools": [],
-  "technologies": [],
-  "links": [],
-  "code_blocks": [],
-  "category": "EXACT name from Existing categories only, or \"\"",
-  "tags": ["2–5 tags"],
-  "usefulness_signals": {
-    "actionability": 1-5,
-    "novelty": 1-5,
-    "specificity": 1-5,
-    "reuse_likelihood": 1-5,
-    "personal_fit": 1-5
-  },
-  "usefulness_score": 1-10,
-  "usefulness_reason": "как правило помогает профилю / снижает повторяющиеся ошибки"
-}
+TASK_JSON_SCHEMA_HINT = """Return ONLY valid JSON (no markdown fences) for a TASK:
+{"title":"imperative action (глагол+объект)","summary":"критерий ГОТОВО (1–2 предложения)","main_idea":"один конкретный следующий шаг","digest":"чеклист 3–6 действий (\\n)","key_ideas":["шаги по порядку"],"practical_takeaways":["блокеры/риски/дедлайн если есть"],"tools":["инструменты если нужны"],"technologies":[],"links":[],"code_blocks":[],"category":"EXACT match from categories or \"\"","tags":["2-5 tags"],"usefulness_signals":{"actionability":1,"novelty":1,"specificity":1,"reuse_likelihood":1,"personal_fit":1},"usefulness_score":5,"usefulness_reason":"важность/срочность для профиля"}
+Rules: key_ideas = executable steps; leave tools/technologies/links/code_blocks empty unless named; vague input → concrete next step in main_idea + askable blockers in practical_takeaways.""".strip()
 
-Rules:
-- main_idea MUST be the rule statement itself.
-- Prefer durable guidance over one-off tasks.
-- Empty tools/links/code unless the rule names them.
-- Respond in Russian when the input is Russian.
-""".strip()
+RULE_JSON_SCHEMA_HINT = """Return ONLY valid JSON (no markdown fences) for a RULE:
+{"title":"короткое имя правила","summary":"когда применять (триггер)","main_idea":"чёткая формулировка правила","digest":"1–3 строки: правило + триггер","key_ideas":["примеры правильного применения"],"practical_takeaways":["антипримеры / чего НЕ делать"],"tools":[],"technologies":[],"links":[],"code_blocks":[],"category":"EXACT match from categories or \"\"","tags":["2-5 tags"],"usefulness_signals":{"actionability":1,"novelty":1,"specificity":1,"reuse_likelihood":1,"personal_fit":1},"usefulness_score":5,"usefulness_reason":"как правило помогает профилю"}
+Rules: main_idea = the rule itself; durable guidance over one-off tasks; empty tools/links/code unless named.""".strip()
 
 
 class RateLimitError(Exception):
@@ -253,6 +148,7 @@ class GroqLLMClient(LLMClient):
             resp = await self.client.chat.completions.create(
                 model=self.model,
                 temperature=0.2,
+                max_tokens=2048,
                 messages=[
                     {"role": "system", "content": system},
                     {"role": "user", "content": user},
@@ -284,6 +180,7 @@ class GroqLLMClient(LLMClient):
             resp = await self.client.chat.completions.create(
                 model=self.model,
                 temperature=0.3,
+                max_tokens=2048,
                 messages=[
                     {"role": "system", "content": system},
                     {"role": "user", "content": user},
@@ -357,7 +254,7 @@ class GoogleLLMClient(LLMClient):
                 asyncio.to_thread(
                     self._generate_sync,
                     prompt,
-                    {"temperature": 0.2, "response_mime_type": "application/json"},
+                    {"temperature": 0.2, "max_output_tokens": 2048, "response_mime_type": "application/json"},
                 ),
                 timeout=90.0,
             )
@@ -392,7 +289,7 @@ class GoogleLLMClient(LLMClient):
                 asyncio.to_thread(
                     self._generate_sync,
                     prompt,
-                    {"temperature": 0.3},
+                    {"temperature": 0.3, "max_output_tokens": 2048},
                 ),
                 timeout=90.0,
             )
@@ -741,8 +638,260 @@ LLM_RATE_LIMIT_WAIT_ROUNDS = 2
 LLM_MAX_RETRY_WAIT_SEC = 45.0
 GROQ_SAFE_INPUT_TOKENS = 5000
 SINGLE_SHOT_MAX_CHARS = 120000
+PREVIEW_MAX_CHARS = 5500
 CHUNK_TARGET_CHARS = 8500
+PROMPT_MAX_TAGS = 24
 _PAGE_MARKER_SPLIT_RE = re.compile(r"(?m)(?=^---\s*Страница\s+\d+)")
+_OCR_SECTION_RE = re.compile(r"(?m)^(?:\[On-screen OCR timed\]|\[On-screen text OCR[^\]]*\]|\[Текст на экране[^\]]*\])\s*$")
+_OCR_TIMED_LINE_RE = re.compile(r"^\[OCR\s+(\d{1,3}:\d{2})(?:\.\d+)?\]\s*(.*)$")
+_URL_OR_CODE_RE = re.compile(
+    r"https?://|\b[\w-]+\.(?:com|io|ai|dev|org|net|app|ru|uz|co|gg)\b|@[a-z0-9_]{3,}|"
+    r"\b(?:pip|npm|npx|uv|git|docker|python|curl)\s+[-\w]",
+    re.I,
+)
+_WORD_TOK_RE = re.compile(r"[a-zA-Zа-яА-ЯёЁ0-9]{2,}")
+_WORD_TOK3_RE = re.compile(r"[a-zA-Zа-яА-ЯёЁ0-9]{3,}")
+_DECOR_LINE_RE = re.compile(r"^[=\-*_~•·]{5,}\s*$")
+_URL_RE = re.compile(r"https?://[^\s<>\"')\]]+")
+
+
+_PROMPT_SKIP_META_TAGS = frozenset(
+    {"reference", "полезное", "разное", "другое", "видео", "video"}
+)
+_PROMPT_TAG_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "claude": ("claude", "клод", "anthropic"),
+    "claude code": ("claude code", "клод код"),
+    "ai монтаж": ("монтаж", "capcut", "капкат", "premiere", "after effects", "remotion", "davinci", "видеоредакт"),
+    "design": ("design", "дизайн", "figma", "фигм", "типограф", "шрифт", "вёрстк", "верстк", "ui/ux", "tailwind", "svg", "брендинг"),
+    "дизайн": ("design", "дизайн", "figma", "фигм", "типограф", "шрифт", "вёрстк", "верстк", "ui/ux", "tailwind", "svg", "брендинг"),
+    "motion": ("motion", "моушн", "after effects", "remotion", "gsap", "lottie", "rive", "jitter", "кинетическ", "шейдер"),
+    "reels": ("reels", "рилс"),
+    "capcut": ("capcut", "капкат"),
+    "canva": ("canva", "канва"),
+}
+
+
+def select_tags_for_prompt(
+    tags: list[str],
+    text: str,
+    *,
+    max_tags: int = PROMPT_MAX_TAGS,
+) -> list[str]:
+    """Select ONLY approved tags relevant to text (never backfill unrelated tags as prompt bait)."""
+    clean = [t.strip() for t in (tags or []) if t and t.strip()]
+    if not clean:
+        return []
+    low = (text or "").lower().replace("ё", "е")
+    if not low.strip():
+        return []
+    text_tokens = set(_WORD_TOK_RE.findall(low))
+    scored: list[tuple[int, int, str]] = []
+    for idx, tag in enumerate(clean):
+        tl = tag.lower().replace("ё", "е")
+        if tl in _PROMPT_SKIP_META_TAGS:
+            continue
+        score = 0
+        cues = _PROMPT_TAG_SYNONYMS.get(tl)
+        if cues:
+            for cue in cues:
+                if cue in low:
+                    score += 3
+        else:
+            t_parts = [p for p in re.split(r"[\s_\-/]+", tl) if len(p) >= 2]
+            if tl in low:
+                score += 4
+            if t_parts:
+                hits = sum(1 for p in t_parts if p in text_tokens)
+                score += hits * 2
+        if score > 0:
+            scored.append((score, idx, tag))
+    matched = [t for _, _, t in sorted(scored, key=lambda x: (-x[0], x[1]))]
+    return matched[:max_tags]
+
+
+def _compact_ocr_section(
+    ocr_text: str,
+    speech_words: set[str],
+    *,
+    max_ocr_chars: int = 3600,
+    max_line_chars: int = 450,
+) -> str:
+    """Deduplicate noisy timed OCR frames and drop lines already spoken verbatim."""
+    lines = ocr_text.splitlines()
+    if not lines:
+        return ""
+    header = "[On-screen OCR]"
+    entries: list[tuple[bool, str, str, set[str]]] = []  # (priority, ts, body, toks)
+    seen_norms: set[str] = set()
+    kept_toks: list[set[str]] = []
+
+    for raw_ln in lines:
+        s = raw_ln.strip()
+        if not s or _OCR_SECTION_RE.match(s):
+            continue
+        m = _OCR_TIMED_LINE_RE.match(s)
+        if m:
+            ts, body = m.group(1), " ".join(m.group(2).split())
+        else:
+            ts, body = "", " ".join(s.split())
+        if not body:
+            continue
+
+        has_signal = bool(_URL_OR_CODE_RE.search(body))
+        toks = set(_WORD_TOK_RE.findall(body.lower()))
+        if not has_signal and (len(body) < 12 or len(toks) < 2):
+            continue
+
+        # Trim runaway OCR lines while keeping any URLs present on that line
+        if len(body) > max_line_chars:
+            urls = _URL_RE.findall(body[max_line_chars:])
+            body = body[:max_line_chars].rstrip() + "…"
+            if urls:
+                body += " " + " ".join(dict.fromkeys(urls[:3]))
+
+        norm = body.lower()
+        if norm in seen_norms:
+            continue
+
+        # Drop OCR lines that merely repeat burned-in subtitles already in speech
+        if not has_signal and speech_words:
+            w3 = set(_WORD_TOK3_RE.findall(norm))
+            if len(w3) >= 3 and len(w3 & speech_words) / len(w3) >= 0.75:
+                continue
+
+        # Near-duplicate against previously kept OCR lines
+        is_near = False
+        if toks:
+            for prev in kept_toks:
+                inter = len(toks & prev)
+                if not inter:
+                    continue
+                if inter / len(toks | prev) >= 0.68 or inter / len(toks) >= 0.82:
+                    is_near = True
+                    break
+        if is_near:
+            continue
+
+        seen_norms.add(norm)
+        kept_toks.append(toks)
+        entries.append((has_signal, ts, body, toks))
+
+    if not entries:
+        return ""
+
+    def _fmt(item: tuple[bool, str, str, set[str]]) -> str:
+        _, ts, body, _ = item
+        return f"[{ts}] {body}" if ts else body
+
+    rendered_all = [_fmt(e) for e in entries]
+    joined = header + "\n" + "\n".join(rendered_all)
+    if len(joined) <= max_ocr_chars:
+        return joined
+
+    # Budget exceeded: keep all URL/code/brand priority lines first, then evenly sample the rest
+    chosen_idx: list[int] = [i for i, e in enumerate(entries) if e[0]]
+    used = len(header) + sum(len(rendered_all[i]) + 1 for i in chosen_idx)
+    remaining = [i for i, e in enumerate(entries) if not e[0]]
+    if remaining and used < max_ocr_chars:
+        # Sample evenly across timeline
+        step = max(1, len(remaining) // max(1, (max_ocr_chars - used) // 90))
+        for i in remaining[::step]:
+            line_len = len(rendered_all[i]) + 1
+            if used + line_len > max_ocr_chars:
+                break
+            chosen_idx.append(i)
+            used += line_len
+    chosen_idx = sorted(set(chosen_idx))
+    if not chosen_idx:
+        # Even first priority line exceeded cap — take clipped prefix
+        return (header + "\n" + rendered_all[0])[:max_ocr_chars]
+    return header + "\n" + "\n".join(rendered_all[i] for i in chosen_idx)
+
+
+def compact_text_for_llm(
+    text: str,
+    *,
+    max_chars: int | None = SINGLE_SHOT_MAX_CHARS,
+    max_ocr_chars: int = 3600,
+) -> str:
+    """
+    Pre-LLM input compaction without mutating stored raw_text.
+    Removes redundant whitespace, repeated boilerplate lines, and noisy/duplicate OCR frames
+    while preserving code blocks, exact URLs, tools, and head+tail coverage.
+    """
+    if not text:
+        return ""
+    s = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not s:
+        return ""
+
+    ocr_match = _OCR_SECTION_RE.search(s)
+    if ocr_match:
+        body_part = s[: ocr_match.start()].strip()
+        ocr_part = s[ocr_match.start() :].strip()
+    else:
+        body_part = s
+        ocr_part = ""
+
+    # Compact non-OCR body while preserving fenced code blocks verbatim
+    out_lines: list[str] = []
+    in_code = False
+    seen_long_lines: set[str] = set()
+    prev_line_norm = ""
+    blank_run = 0
+
+    for ln in body_part.splitlines():
+        stripped = ln.strip()
+        if stripped.startswith("```"):
+            in_code = not in_code
+            blank_run = 0
+            out_lines.append(ln.rstrip())
+            continue
+        if in_code:
+            out_lines.append(ln.rstrip())
+            continue
+        if not stripped:
+            blank_run += 1
+            if blank_run <= 1 and out_lines:
+                out_lines.append("")
+            continue
+        blank_run = 0
+        if _DECOR_LINE_RE.match(stripped) and not _PAGE_MARKER_SPLIT_RE.match(stripped):
+            continue
+        clean_ln = re.sub(r"[ \t]{2,}", " ", stripped)
+        norm = clean_ln.lower()
+        # Drop exact consecutive duplicates and repeated short boilerplate lines (headers/footers/banners)
+        if norm == prev_line_norm:
+            continue
+        if 24 <= len(clean_ln) <= 180 and not _URL_RE.search(clean_ln) and norm in seen_long_lines:
+            continue
+        if 24 <= len(clean_ln) <= 180:
+            seen_long_lines.add(norm)
+        prev_line_norm = norm
+        out_lines.append(clean_ln)
+
+    compacted_body = "\n".join(out_lines).strip()
+
+    if ocr_part:
+        speech_words = set(_WORD_TOK3_RE.findall(compacted_body.lower()))
+        compacted_ocr = _compact_ocr_section(ocr_part, speech_words, max_ocr_chars=max_ocr_chars)
+        combined = f"{compacted_body}\n\n{compacted_ocr}".strip() if compacted_body else compacted_ocr
+    else:
+        combined = compacted_body
+
+    if max_chars is not None and len(combined) > max_chars:
+        head_len = int(max_chars * 0.75)
+        tail_len = max(0, max_chars - head_len - 16)
+        head = combined[:head_len].rstrip()
+        tail = combined[-tail_len:].lstrip() if tail_len > 0 else ""
+        middle = combined[head_len : len(combined) - tail_len if tail_len > 0 else len(combined)]
+        # Keep any unique URLs from the omitted middle so grounding/links stay intact
+        kept_urls = set(_URL_RE.findall(head)) | set(_URL_RE.findall(tail))
+        mid_urls = [u for u in dict.fromkeys(_URL_RE.findall(middle)) if u not in kept_urls][:8]
+        mid_note = "\n[...]\n" + ("URLs: " + " ".join(mid_urls) + "\n" if mid_urls else "")
+        combined = (head + mid_note + tail).strip()
+
+    return combined
 
 
 def estimate_tokens(text: str) -> int:
@@ -832,7 +981,13 @@ async def with_llm_fallback(session, fn, *, prefer_providers: list[str] | None =
         parse_retry_after_seconds,
         with_llm_slot,
     )
-    from app.services.key_pool import acquire_keys, mark_key_result
+    from app.services.key_pool import acquire_keys, call_with_supported_kwargs, mark_key_result
+    from app.services.quotas import (
+        QuotaExceededError,
+        check_or_consume_shared_llm_quota,
+        get_active_llm_user_id,
+        user_has_own_key,
+    )
 
     settings = get_settings()
     if prefer_providers:
@@ -847,6 +1002,8 @@ async def with_llm_fallback(session, fn, *, prefer_providers: list[str] | None =
         preferred = settings.ai_provider if settings.ai_provider in {"groq", "google"} else "groq"
         order = [preferred] + [p for p in ("groq", "google") if p != preferred]
     errors: list[str] = []
+    active_uid = get_active_llm_user_id()
+    charged_shared_quota = False
 
     for wait_round in range(LLM_RATE_LIMIT_WAIT_ROUNDS + 1):
         shortest_wait: float | None = None
@@ -855,7 +1012,12 @@ async def with_llm_fallback(session, fn, *, prefer_providers: list[str] | None =
         saw_payload_too_large = False
 
         for provider in order:
-            keys = await acquire_keys(session, provider)
+            keys = await call_with_supported_kwargs(acquire_keys, session, provider, check_quota=False)
+            if keys and active_uid and not charged_shared_quota:
+                has_own = await user_has_own_key(session, active_uid, provider)
+                if not has_own:
+                    await check_or_consume_shared_llm_quota(session, active_uid, consume=True)
+                    charged_shared_quota = True
             for pk in keys:
                 cd_left = key_cooldown_remaining(pk.id)
                 if cd_left > 0 and wait_round < LLM_RATE_LIMIT_WAIT_ROUNDS:
@@ -870,6 +1032,8 @@ async def with_llm_fallback(session, fn, *, prefer_providers: list[str] | None =
                     result = await with_llm_slot(fn(client))
                     await mark_key_result(session, pk.id, ok=True)
                     return result
+                except QuotaExceededError:
+                    raise
                 except PayloadTooLargeError as e:
                     saw_payload_too_large = True
                     errors.append(f"{provider}:{pk.id}: {e}")
@@ -917,14 +1081,24 @@ async def with_llm_fallback(session, fn, *, prefer_providers: list[str] | None =
 
 async def with_transcribe_fallback(session, fn, *, settings: Settings | None = None):
     """Call async fn(transcribe_client) rotating across all pooled Groq keys (DB + .env)."""
-    from app.services.key_pool import acquire_keys, mark_key_result
+    from app.services.key_pool import acquire_keys, call_with_supported_kwargs, mark_key_result
+    from app.services.quotas import (
+        QuotaExceededError,
+        check_or_consume_shared_llm_quota,
+        get_active_llm_user_id,
+        user_has_own_key,
+    )
 
     cfg = settings or get_settings()
     if cfg.transcribe_provider != "groq":
         raise RuntimeError(f"Unsupported TRANSCRIBE_PROVIDER={cfg.transcribe_provider}")
-    keys = await acquire_keys(session, "groq")
+    keys = await call_with_supported_kwargs(acquire_keys, session, "groq", check_quota=False)
     if not keys:
         raise RuntimeError("No Groq keys for transcription — add in Settings or .env")
+
+    active_uid = get_active_llm_user_id()
+    if active_uid and not await user_has_own_key(session, active_uid, "groq"):
+        await check_or_consume_shared_llm_quota(session, active_uid, consume=True)
 
     errors: list[str] = []
     for pk in keys:
@@ -933,6 +1107,8 @@ async def with_transcribe_fallback(session, fn, *, settings: Settings | None = N
             result = await fn(client)
             await mark_key_result(session, pk.id, ok=True)
             return result
+        except QuotaExceededError:
+            raise
         except RateLimitError as e:
             errors.append(f"groq:{pk.id}: {e}")
             await mark_key_result(session, pk.id, ok=False, error=str(e)[:300])
@@ -1008,9 +1184,9 @@ def get_transcribe_client(settings: Settings | None = None) -> TranscribeClient:
 async def _has_provider_keys(session, provider: str, settings: Settings) -> bool:
     if session is not None:
         try:
-            from app.services.key_pool import acquire_keys
+            from app.services.key_pool import acquire_keys, call_with_supported_kwargs
 
-            return bool(await acquire_keys(session, provider))
+            return bool(await call_with_supported_kwargs(acquire_keys, session, provider, check_quota=False))
         except Exception:
             return False
     if provider == "google":
@@ -1039,16 +1215,14 @@ async def _condense_large_document(
         chunks = [chunks[i] for i in picked]
 
     chunk_system = (
-        "You compress one section of a larger document for a personal knowledge base. "
-        "Respond in the source language (Russian if Russian). "
-        "Return compact structured bullets (max ~750 chars): section topic, key facts/steps, "
-        "every concrete tool/product name mentioned, and copy any http(s) URLs verbatim. "
-        "Do NOT invent anything not in the chunk."
+        "Compress one document section for a personal knowledge base (same language as source). "
+        "Return compact bullets (≤650 chars): topic, key facts/steps, every concrete tool/product name, "
+        "and verbatim http(s) URLs. Do NOT invent anything."
     )
 
     notes: list[str] = []
     for idx, ch in enumerate(chunks, 1):
-        prompt = f"Fragment {idx}/{len(chunks)}:\n\n{ch}"
+        prompt = f"[{idx}/{len(chunks)}]\n{ch}"
         try:
             if session is not None:
                 async def _run_chunk(client: LLMClient, p: str = prompt) -> str:
@@ -1063,6 +1237,10 @@ async def _condense_large_document(
             if summary:
                 notes.append(f"[Фрагмент {idx}/{len(chunks)}]\n{summary.strip()}")
         except Exception as exc:
+            from app.services.quotas import QuotaExceededError
+
+            if isinstance(exc, QuotaExceededError):
+                raise
             log.warning("doc_chunk_condense_failed", chunk=idx, total=len(chunks), error=str(exc)[:200])
             # Fallback to compact excerpt of this chunk so we never silently drop it
             notes.append(f"[Фрагмент {idx}/{len(chunks)}]\n{ch[:700].strip()}")
@@ -1097,65 +1275,66 @@ async def analyze_material(
     kind = (entry_kind or "knowledge").strip().lower()
     if kind == "task":
         schema_hint = TASK_JSON_SCHEMA_HINT
-        role = "Chronicum task extractor. Turn the input into an actionable task card."
-        mode = "task card"
+        role = "Chronicum task extractor."
     elif kind == "rule":
         schema_hint = RULE_JSON_SCHEMA_HINT
-        role = "Chronicum rule extractor. Turn the input into a durable operating rule."
-        mode = "rule card"
+        role = "Chronicum rule extractor."
     else:
-        schema_hint = CARD_JSON_SCHEMA_HINT
+        schema_hint = PREVIEW_CARD_JSON_SCHEMA_HINT if preview else CARD_JSON_SCHEMA_HINT
         role = "Chronicum knowledge extractor."
-        mode = "brief preview relevance analysis" if preview else "full knowledge card"
 
     profile = personal_profile
     if profile is None and session is not None:
-        from app.services.key_pool import get_app_settings
+        from app.services.key_pool import call_with_supported_kwargs, get_app_settings
+        from app.services.quotas import get_active_llm_user_id
 
-        app_cfg = await get_app_settings(session)
+        app_cfg = await call_with_supported_kwargs(
+            get_app_settings, session, user_id=get_active_llm_user_id()
+        )
         profile = app_cfg.get("personal_profile")
 
     from app.services.key_pool import format_profile_for_prompt
 
     profile_block = format_profile_for_prompt(profile)
-
-    system = (
-        f"{role} Produce a {mode}. Respond in Russian when source is Russian.\n"
-        f"{schema_hint}\n"
-        f"{profile_block}\n"
-        f"Existing categories (CLOSED LIST — pick exact string or \"\"): "
-        f"{', '.join(categories) if categories else '(none yet — leave category empty)'}\n"
-        f"Existing approved tags: {', '.join(tags) if tags else '(none yet)'}\n"
-        "Category rules: copy an existing category name EXACTLY, or use empty string. "
-        "Do NOT create new category names. Do NOT assign a category that does not clearly fit.\n"
-        "Reuse existing tag strings exactly when they fit. "
-        "Be a strict reviewer on usefulness_signals — generosity and ignoring the personal profile make the archive useless."
+    # Compact pre-LLM text first (never mutates stored raw_text)
+    doc_compacted = compact_text_for_llm(
+        raw_text,
+        max_chars=PREVIEW_MAX_CHARS if preview else None,
+        max_ocr_chars=1500 if preview else 3600,
     )
+    selected_tags = select_tags_for_prompt(tags, doc_compacted, max_tags=PROMPT_MAX_TAGS)
+
+    sys_parts = [
+        f"{role} Respond in Russian when source is Russian.",
+        schema_hint,
+        profile_block,
+    ]
+    if categories:
+        sys_parts.append(f"Categories (CLOSED — exact match or \"\"): {', '.join(categories)}")
+    else:
+        sys_parts.append('Categories: none (use "")')
+    if selected_tags:
+        sys_parts.append(
+            f"Matching approved tags (reuse ONLY if central to topic; also create specific topic/tool tags): {', '.join(selected_tags)}"
+        )
+    else:
+        sys_parts.append("Tags: create 2-5 specific topic/tool tags grounded in THIS text.")
+    system = "\n".join(sys_parts)
+
     if speech_weak:
         system += (
-            "\n\nSPEECH_WEAK: Spoken transcript is missing or Whisper hallucination. "
-            "Use caption + on-screen OCR / SCREEN RESOURCES only. "
-            "Do NOT invent spoken steps or dialogue. digest: at most 3 short bullets grounded in caption/OCR; "
-            "actionability ≤ 3; usefulness_score after calibration will be low-to-mid — keep signals honest."
+            "\nSPEECH_WEAK: transcript missing/unreliable — use caption+OCR/SCREEN RESOURCES only; "
+            "no invented dialogue/steps; digest ≤3 bullets; actionability≤3."
         )
     elif speech_offtopic:
         system += (
-            "\n\nSPEECH_OFFTOPIC: Spoken audio does not match the on-screen topic "
-            "(ad jingle / music bed / unrelated voiceover). "
-            "Ignore spoken lyrics for tools and digest. "
-            "Use caption + on-screen OCR / SCREEN RESOURCES brands only. "
-            "Do NOT invent workflows (e.g. After Effects steps) from the audio. "
-            "digest: at most 3 short bullets grounded in caption/OCR brands and CTA; "
-            "actionability ≤ 3; keep usefulness honest and low-to-mid."
+            "\nSPEECH_OFFTOPIC: audio unrelated (music/ad) — ignore lyrics; "
+            "use caption+OCR/SCREEN RESOURCES only; no invented workflows; digest ≤3 bullets; actionability≤3."
         )
     res_block = (screen_resources or "").strip()
 
     def _build_user(doc_text: str) -> str:
-        return (
-            f"{res_block}\n\nMaterial text:\n\n{doc_text}"
-            if res_block
-            else f"Material text:\n\n{doc_text}"
-        )
+        return f"{res_block}\n\n{doc_text}" if res_block else doc_text
 
     async def _call_json(user_prompt: str, *, prefer_providers: list[str] | None = None) -> LLMResult:
         if session is not None:
@@ -1169,12 +1348,12 @@ async def analyze_material(
         return await with_llm_slot(client.complete_json(system, user_prompt))
 
     has_google = await _has_provider_keys(session, "google", settings)
-    doc_for_analysis = raw_text
+    doc_for_analysis = doc_compacted or raw_text
 
-    if len(raw_text) > SINGLE_SHOT_MAX_CHARS:
-        log.info("analyze_large_doc_map_reduce", chars=len(raw_text), has_google=has_google)
+    if len(doc_for_analysis) > SINGLE_SHOT_MAX_CHARS:
+        log.info("analyze_large_doc_map_reduce", chars=len(doc_for_analysis), has_google=has_google)
         doc_for_analysis = await _condense_large_document(
-            raw_text,
+            doc_for_analysis,
             session=session,
             settings=settings,
             prefer_providers=["google", "groq"] if has_google else None,

@@ -490,7 +490,7 @@ async def test_h6_auto_moments_does_not_download_after_youtube_captions_fast_pat
         monkeypatch.setattr(
             processing_mod,
             "extract_text_for_material",
-            AsyncMock(return_value=("[0:05] Useful caption content", "Caption Video", 120.0, 0.0, None)),
+            AsyncMock(return_value=("[0:05] Useful YouTube caption content", "Caption Video", 120.0, 0.0, None)),
         )
         from app.ai import LLMResult
         from app.ai.schemas import KnowledgeCard, UsefulnessSignals

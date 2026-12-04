@@ -1,15 +1,23 @@
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.api.auth_routes import router as auth_router
+from app.api.deps import AuthContext, require_auth
 from app.api.routes import router as api_router
 from app.config import get_settings
 from app.logging_setup import get_logger, setup_logging
 from app.mcp_http import build_mcp_asgi, mcp_http_enabled
 from app.middleware_access import AccessLogMiddleware
+from app.security_middleware import (
+    RateLimitMiddleware,
+    RequestBodyLimitMiddleware,
+    SecurityHeadersMiddleware,
+)
+from app.services.auth import AuthError
+from app.services.quotas import QuotaExceededError
 
 settings = get_settings()
 setup_logging(settings.log_level)
@@ -23,8 +31,16 @@ async def lifespan(_app: FastAPI):
     current.validate_security_posture()
     for warning in current.security_warnings():
         log.warning("security_posture_warning", detail=warning)
+    if current.dev_auto_login_owner:
+        log.warning(
+            "dev_auto_login_owner_enabled",
+            app_env=current.app_env,
+            note="Local loopback/LAN requests can auto-sign in as owner via /api/auth/dev-login",
+        )
+    backup_task = None
     if current.is_lite:
         from app.db import init_lite_db
+        from app.services.backup import start_auto_backup_task
         from app.services.queue import recover_lite_queue, start_lite_watchdog
 
         await init_lite_db()
@@ -33,6 +49,7 @@ async def lifespan(_app: FastAPI):
         except Exception as e:  # noqa: BLE001 — startup must not die on reclaim
             log.warning("startup_reclaim_failed", error=str(e)[:300])
         start_lite_watchdog()
+        backup_task = start_auto_backup_task(current)
     else:
         try:
             from app.services.queue import reclaim_and_enqueue
@@ -52,21 +69,71 @@ async def lifespan(_app: FastAPI):
         else:
             yield
     finally:
+        if backup_task is not None:
+            backup_task.cancel()
+            try:
+                await backup_task
+            except Exception:
+                pass
         if current.is_lite:
             from app.services.queue import shutdown_lite_queue
 
             await shutdown_lite_queue()
 
 
-app = FastAPI(title="Chronicum", version="0.3.0", lifespan=lifespan)
+_docs = bool(settings.api_docs_enabled)
+app = FastAPI(
+    title="Chronicum",
+    version="0.3.0",
+    lifespan=lifespan,
+    docs_url="/docs" if _docs else None,
+    redoc_url="/redoc" if _docs else None,
+    openapi_url="/openapi.json" if _docs else None,
+)
+
+
+@app.exception_handler(AuthError)
+async def _auth_error(_request: Request, exc: AuthError) -> JSONResponse:
+    headers = {"Retry-After": str(exc.retry_after)} if exc.retry_after else None
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"detail": exc.detail, "code": exc.code},
+        headers=headers,
+    )
+
+
+@app.exception_handler(QuotaExceededError)
+async def _quota_error(_request: Request, exc: QuotaExceededError) -> JSONResponse:
+    return JSONResponse(
+        status_code=429,
+        content={"detail": exc.message, "code": exc.code},
+    )
+
+
+@app.exception_handler(Exception)
+async def _unhandled_error(request: Request, exc: Exception) -> JSONResponse:
+    # Details (and the traceback) go to the server log only, never to the client.
+    log.error("unhandled_exception", path=request.url.path, error_type=type(exc).__name__)
+    return JSONResponse(
+        status_code=500,
+        content={"detail": "Внутренняя ошибка сервера. Подробности записаны в лог."},
+    )
+
+
+# Starlette runs the last-added middleware first: CORS -> headers -> access log -> limits.
+app.add_middleware(RequestBodyLimitMiddleware)
+app.add_middleware(RateLimitMiddleware)
+app.add_middleware(AccessLogMiddleware)
+app.add_middleware(SecurityHeadersMiddleware)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=settings.cors_origin_list or ["*"],
+    allow_origins=settings.cors_origin_list,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-Request-Id", "Mcp-Session-Id", "Mcp-Protocol-Version"],
+    expose_headers=["X-Request-Id", "Retry-After"],
+    max_age=600,
 )
-app.add_middleware(AccessLogMiddleware)
 app.include_router(auth_router)
 app.include_router(api_router)
 if _mcp_asgi is not None:
@@ -75,6 +142,22 @@ if _mcp_asgi is not None:
 
 @app.get("/health")
 async def health() -> JSONResponse:
+    """Public liveness probe: no provider/model/usage details (those need auth)."""
+    s = get_settings()
+    return JSONResponse(
+        {
+            "status": "ok",
+            "mode": "lite" if s.is_lite else "full",
+            "ai_ready": s.ai_ready,
+            "web_ready": True,
+            "mcp_http": mcp_http_enabled(),
+            "mcp_path": "/mcp" if mcp_http_enabled() else None,
+        }
+    )
+
+
+@app.get("/api/health/details")
+async def health_details(_auth: AuthContext = Depends(require_auth)) -> JSONResponse:
     s = get_settings()
     from app.services.groq_health import get_groq_llm_status
 

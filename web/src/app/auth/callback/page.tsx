@@ -4,58 +4,82 @@ import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { BrandMark } from "@/components/BrandMark";
-import { getToken, setToken } from "@/lib/api";
+import { getToken, googleLoginUrl, setToken } from "@/lib/api";
+import { formatOAuthError, sanitizeInternalRedirect } from "@/lib/security";
 
 export default function AuthCallbackPage() {
   const router = useRouter();
   const [error, setError] = useState<string | null>(null);
-  const handled = useRef(false);
+  const lastOutcome = useRef<"none" | "token" | "error">("none");
 
   useEffect(() => {
-    if (handled.current) return;
+    const processLocation = () => {
+      const hash = typeof window !== "undefined" ? window.location.hash.replace(/^#/, "") : "";
+      const hashParams = new URLSearchParams(hash);
+      const searchParams =
+        typeof window !== "undefined"
+          ? new URLSearchParams(window.location.search)
+          : new URLSearchParams();
 
-    const hash = typeof window !== "undefined" ? window.location.hash.replace(/^#/, "") : "";
-    const params = new URLSearchParams(hash);
-    const token = params.get("token");
-    const err = params.get("error");
+      const token = hashParams.get("token");
+      const err = hashParams.get("error") || searchParams.get("error");
+      const nextPath = sanitizeInternalRedirect(
+        hashParams.get("next") || searchParams.get("next"),
+        "/archive"
+      );
 
-    if (err) {
-      handled.current = true;
-      setError(err);
-      return;
-    }
+      if (err) {
+        lastOutcome.current = "error";
+        window.history.replaceState(null, "", "/auth/callback");
+        setError(formatOAuthError(err));
+        return;
+      }
 
-    // Already stored (Strict Mode / effect re-run after hash stripped)
-    if (!token && getToken()) {
-      handled.current = true;
-      router.replace("/archive");
-      return;
-    }
+      if (token) {
+        lastOutcome.current = "token";
+        setError(null);
+        setToken(token);
+        window.history.replaceState(null, "", "/auth/callback");
+        router.replace(nextPath);
+        return;
+      }
 
-    if (!token) {
-      handled.current = true;
-      setError("Нет токена в ответе Google");
-      return;
-    }
+      // Already processed in Strict Mode / effect re-run after URL fragment was stripped
+      if (lastOutcome.current === "error") return;
+      if (lastOutcome.current === "token" || getToken()) {
+        router.replace(nextPath);
+        return;
+      }
 
-    handled.current = true;
-    setToken(token);
-    window.history.replaceState(null, "", "/auth/callback");
-    router.replace("/archive");
+      lastOutcome.current = "error";
+      setError("Нет токена в ответе Google. Попробуйте войти через Google ещё раз.");
+    };
+
+    processLocation();
+    window.addEventListener("hashchange", processLocation);
+    return () => window.removeEventListener("hashchange", processLocation);
   }, [router]);
 
   return (
-    <main className="relative z-10 mx-auto flex min-h-[100dvh] max-w-lg flex-col items-center justify-center gap-3 px-6">
+    <main className="relative z-10 mx-auto flex min-h-[100dvh] max-w-lg flex-col items-center justify-center gap-4 px-6 text-center">
       <BrandMark size={48} className="animate-fade rounded-2xl" priority />
       {error ? (
         <>
-          <p className="text-center text-sm text-[var(--danger,#b33)]">{error}</p>
-          <Link href="/" className="text-sm text-[var(--accent)] underline">
+          <p className="text-sm text-[var(--danger,#e05d5d)]" role="alert">
+            {error}
+          </p>
+          <a href={googleLoginUrl()} className="auth-gate-google">
+            Попробовать снова через Google
+          </a>
+          <Link
+            href="/"
+            className="text-xs text-[var(--muted)] underline underline-offset-4 hover:text-[var(--ink)]"
+          >
             Назад ко входу
           </Link>
         </>
       ) : (
-        <p className="text-sm text-[var(--muted)] animate-fade">Входим…</p>
+        <p className="text-sm text-[var(--muted)] animate-fade">Входим через Google…</p>
       )}
     </main>
   );
