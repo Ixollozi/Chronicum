@@ -5,7 +5,7 @@ from pathlib import Path
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import defer, selectinload
 
 from app.api.deps import AuthContext, require_auth, scope_user_id
 from app.api.schemas import (
@@ -41,6 +41,7 @@ from app.api.schemas import (
     MaterialListItem,
     MaterialListResponse,
     MaterialPatch,
+    MaterialRawTextResponse,
     MaterialsBusyResponse,
     NoteCreate,
     PasteCommitRequest,
@@ -134,14 +135,28 @@ def to_list_item(m: Material) -> MaterialListItem:
     )
 
 
-def to_detail(m: Material) -> MaterialDetail:
+def to_detail(
+    m: Material,
+    *,
+    include_raw_text: bool = True,
+    include_evidence: bool = True,
+    raw_text_length: int | None = None,
+) -> MaterialDetail:
     from app.services.audio_media import material_has_audio
     from app.services.resources import coerce_link_items
 
     base = to_list_item(m)
+    raw_val = m.raw_text if include_raw_text else None
+    raw_len = (
+        int(raw_text_length)
+        if raw_text_length is not None
+        else len(raw_val or "")
+    )
     return MaterialDetail(
         **base.model_dump(),
-        raw_text=m.raw_text,
+        raw_text=raw_val,
+        has_raw_text=raw_len > 0,
+        raw_text_length=raw_len,
         key_ideas=m.key_ideas or [],
         practical_takeaways=m.practical_takeaways or [],
         tools=m.tools or [],
@@ -156,8 +171,8 @@ def to_detail(m: Material) -> MaterialDetail:
         usage_tokens_out=m.usage_tokens_out or 0,
         usage_audio_seconds=m.usage_audio_seconds or 0,
         digest=getattr(m, "digest", None),
-        evidence=getattr(m, "evidence", None) or [],
-        locked_fields=getattr(m, "locked_fields", None) or [],
+        evidence=(getattr(m, "evidence", None) or []) if include_evidence else [],
+        locked_fields=(getattr(m, "locked_fields", None) or []) if include_evidence else [],
         detailed_explanation=getattr(m, "detailed_explanation", None),
         objective_evaluation=getattr(m, "objective_evaluation", None),
         ai_opinion=getattr(m, "ai_opinion", None),
@@ -223,6 +238,22 @@ async def list_materials(
     offset: int = Query(default=0, ge=0),
 ):
     stmt = select(Material).options(
+        defer(Material.raw_text),
+        defer(Material.evidence),
+        defer(Material.locked_fields),
+        defer(Material.embedding),
+        defer(Material.detailed_explanation),
+        defer(Material.key_moments),
+        defer(Material.ai_opinion),
+        defer(Material.ai_opinion_sources),
+        defer(Material.code_blocks),
+        defer(Material.key_ideas),
+        defer(Material.practical_takeaways),
+        defer(Material.tools),
+        defer(Material.technologies),
+        defer(Material.links),
+        defer(Material.objective_evaluation),
+        defer(Material.digest),
         selectinload(Material.category),
         selectinload(Material.tags).selectinload(MaterialTag.tag),
     )
@@ -284,11 +315,62 @@ async def list_materials(
 @router.get("/materials/{material_id}", response_model=MaterialDetail)
 async def get_material(
     material_id: str,
+    view: str = Query(default="full", pattern="^(full|card)$"),
     session: AsyncSession = Depends(get_session),
     auth: AuthContext = Depends(require_auth),
 ):
+    if view == "card":
+        row = (
+            await session.execute(
+                select(Material, func.length(func.coalesce(Material.raw_text, "")))
+                .options(
+                    defer(Material.raw_text),
+                    defer(Material.evidence),
+                    defer(Material.locked_fields),
+                    defer(Material.embedding),
+                    selectinload(Material.category),
+                    selectinload(Material.tags).selectinload(MaterialTag.tag),
+                )
+                .where(Material.id == material_id)
+            )
+        ).first()
+        m = ensure_material_access(row[0] if row else None, auth)
+        raw_len = int((row[1] if row else 0) or 0)
+        return to_detail(
+            m,
+            include_raw_text=False,
+            include_evidence=False,
+            raw_text_length=raw_len,
+        )
     m = await _get_material(session, material_id, auth)
     return to_detail(m)
+
+
+@router.get("/materials/{material_id}/raw-text", response_model=MaterialRawTextResponse)
+async def get_material_raw_text(
+    material_id: str,
+    session: AsyncSession = Depends(get_session),
+    auth: AuthContext = Depends(require_auth),
+):
+    m = (
+        await session.execute(
+            select(Material)
+            .options(
+                defer(Material.evidence),
+                defer(Material.locked_fields),
+                defer(Material.embedding),
+                defer(Material.detailed_explanation),
+                defer(Material.key_moments),
+            )
+            .where(Material.id == material_id)
+        )
+    ).scalars().first()
+    m = ensure_material_access(m, auth)
+    return MaterialRawTextResponse(
+        id=m.id,
+        raw_text=m.raw_text,
+        duration_seconds=m.duration_seconds,
+    )
 
 
 @router.delete("/materials/{material_id}", response_model=MaterialDeleteResponse)
@@ -1617,15 +1699,21 @@ async def serve_audio(
 ):
     from fastapi.responses import FileResponse
 
-    await _get_material(session, material_id, auth)
-
     from app.services.audio_media import audio_media_type, resolve_material_audio
 
     m = (
-        await session.execute(select(Material).where(Material.id == material_id))
+        await session.execute(
+            select(Material)
+            .options(
+                defer(Material.raw_text),
+                defer(Material.evidence),
+                defer(Material.locked_fields),
+                defer(Material.embedding),
+            )
+            .where(Material.id == material_id)
+        )
     ).scalars().first()
-    if not m:
-        raise HTTPException(404, "Not found")
+    m = ensure_material_access(m, auth)
     path = resolve_material_audio(m)
     if not path:
         raise HTTPException(404, "No audio for this material")

@@ -134,15 +134,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         registrationOpen: true,
         devAutoLogin: false,
       };
-      try {
-        gState = { phase: "ready", ...(await authClient.status()) };
-      } catch {
-        // keep the "unreachable" defaults so the gate still renders
-      }
-      if (!cancelled) setAuthStatus(gState);
-
       const token = getToken();
       if (!token) {
+        try {
+          gState = { phase: "ready", ...(await authClient.status()) };
+        } catch {
+          // keep the "unreachable" defaults so the gate still renders
+        }
+        if (!cancelled) setAuthStatus(gState);
         const ok = await tryDevAutoLogin(Boolean(gState.devAutoLogin));
         if (!cancelled) {
           setAuthed(ok);
@@ -150,28 +149,37 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         }
         return;
       }
-      try {
-        const me = await client.authMe();
-        if (cancelled) return;
+
+      // Existing session token: render optimistically so route data loads in parallel
+      // instead of waiting for two sequential auth round-trips; 401/gate checks still revoke.
+      if (!cancelled) {
+        setAuthed(true);
+        setReady(true);
+      }
+
+      const [statusRes, meRes] = await Promise.allSettled([
+        authClient.status(),
+        client.authMe(),
+      ]);
+      if (cancelled) return;
+
+      if (statusRes.status === "fulfilled") {
+        gState = { phase: "ready", ...statusRes.value };
+      }
+      setAuthStatus(gState);
+
+      if (meRes.status === "fulfilled") {
+        const me = meRes.value;
         if (isGoogleSession(me) || me.is_admin || !(gState.googleReady || gState.passwordEnabled)) {
           setAuthed(true);
-        } else {
-          const ok = await tryDevAutoLogin(Boolean(gState.devAutoLogin));
-          if (!cancelled) {
-            if (!ok) clearToken("invalid");
-            setAuthed(ok);
-          }
+          return;
         }
-      } catch {
-        if (!cancelled) {
-          const ok = await tryDevAutoLogin(Boolean(gState.devAutoLogin));
-          if (!cancelled) {
-            if (!ok) clearToken("invalid");
-            setAuthed(ok);
-          }
-        }
-      } finally {
-        if (!cancelled) setReady(true);
+      }
+
+      const ok = await tryDevAutoLogin(Boolean(gState.devAutoLogin));
+      if (!cancelled) {
+        if (!ok) clearToken("invalid");
+        setAuthed(ok);
       }
     })();
 

@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from starlette.middleware.gzip import GZipMiddleware
 
 from app.api.auth_routes import router as auth_router
 from app.api.deps import AuthContext, require_auth
@@ -157,11 +158,35 @@ class _McpPathNormalizeMiddleware:
         await self.asgi_app(scope, receive, send)
 
 
-# Starlette runs the last-added middleware first: MCP path norm -> CORS -> headers -> access log -> limits.
+class _ApiGZipMiddleware:
+    """Compress JSON/text API responses while bypassing streaming MCP and binary media."""
+
+    def __init__(self, asgi_app, minimum_size: int = 500):
+        self.asgi_app = asgi_app
+        self.gzip_app = GZipMiddleware(asgi_app, minimum_size=minimum_size)
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") == "http":
+            path = scope.get("path") or ""
+            if (
+                path.startswith("/mcp")
+                or path.endswith("/audio")
+                or path.endswith("/tts")
+                or "/moments/" in path
+            ):
+                await self.asgi_app(scope, receive, send)
+                return
+            await self.gzip_app(scope, receive, send)
+            return
+        await self.asgi_app(scope, receive, send)
+
+
+# Starlette runs the last-added middleware first: MCP path norm -> CORS -> gzip -> headers -> access log -> limits.
 app.add_middleware(RequestBodyLimitMiddleware)
 app.add_middleware(RateLimitMiddleware)
 app.add_middleware(AccessLogMiddleware)
 app.add_middleware(SecurityHeadersMiddleware)
+app.add_middleware(_ApiGZipMiddleware, minimum_size=500)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origin_list,

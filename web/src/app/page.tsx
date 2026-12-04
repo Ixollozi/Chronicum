@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import { BrandMark } from "@/components/BrandMark";
 import { client, type ComposerMode, type ComposerResult, type GraphPayload, type MaterialListItem } from "@/lib/api";
+import { seedMaterialList } from "@/lib/materialCache";
 import { nodeTypeLabel, searchGraphNodes } from "@/lib/graphSearch";
 
 function autosizeTextarea(el: HTMLTextAreaElement) {
@@ -152,6 +153,7 @@ export default function HomePage() {
     setShowSuggest(false);
     try {
       const res = await client.composer(value, mode);
+      if (res.sources?.length) seedMaterialList(res.sources);
       setResult(res);
       if (res.intent === "search" || res.intent === "refuse") {
         setLastQuery(value);
