@@ -228,6 +228,8 @@ class Material(Base):
     error_message: Mapped[str | None] = mapped_column(Text)
     duration_seconds: Mapped[float | None] = mapped_column(Float)
     file_path: Mapped[str | None] = mapped_column(String(1000))
+    media_state: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    media_purged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     usage_tokens_in: Mapped[int] = mapped_column(Integer, default=0)
     usage_tokens_out: Mapped[int] = mapped_column(Integer, default=0)

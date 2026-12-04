@@ -1,0 +1,10 @@
+/opt/chronicum/data/logs/media-cleanup.log {
+    weekly
+    rotate 8
+    maxsize 20M
+    compress
+    delaycompress
+    missingok
+    notifempty
+    create 0640 chronicum chronicum
+}

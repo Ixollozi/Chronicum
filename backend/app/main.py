@@ -1,3 +1,4 @@
+import asyncio
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, Request
@@ -17,6 +18,7 @@ from app.security_middleware import (
     SecurityHeadersMiddleware,
 )
 from app.services.auth import AuthError
+from app.services.disk_guard import DiskGuardError, get_cached_disk_status, read_disk_state
 from app.services.quotas import QuotaExceededError
 
 settings = get_settings()
@@ -77,18 +79,19 @@ async def lifespan(_app: FastAPI):
         else:
             yield
     finally:
-        if backup_task is not None:
-            backup_task.cancel()
+        try:
+            if backup_task is not None:
+                backup_task.cancel()
+                await asyncio.gather(backup_task, return_exceptions=True)
+        finally:
             try:
-                await backup_task
-            except Exception:
-                pass
-        if current.is_lite:
-            from app.services.queue import shutdown_lite_queue
+                if current.is_lite:
+                    from app.services.queue import shutdown_lite_queue
 
-            await shutdown_lite_queue()
-        if sqlite_lock is not None:
-            sqlite_lock.release()
+                    await shutdown_lite_queue()
+            finally:
+                if sqlite_lock is not None:
+                    sqlite_lock.release()
 
 
 _docs = bool(settings.api_docs_enabled and not settings.is_production)
@@ -117,6 +120,14 @@ async def _quota_error(_request: Request, exc: QuotaExceededError) -> JSONRespon
     return JSONResponse(
         status_code=429,
         content={"detail": exc.message, "code": exc.code},
+    )
+
+
+@app.exception_handler(DiskGuardError)
+async def _disk_guard_error(_request: Request, exc: DiskGuardError) -> JSONResponse:
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"detail": exc.message, "code": "disk_space_low"},
     )
 
 
@@ -171,12 +182,15 @@ if _mcp_asgi is not None:
 async def health() -> JSONResponse:
     """Public liveness probe: no provider/model/usage details (those need auth)."""
     s = get_settings()
+    disk = get_cached_disk_status(s)
     return JSONResponse(
         {
             "status": "ok",
             "mode": "lite" if s.is_lite else "full",
             "ai_ready": s.ai_ready,
             "web_ready": True,
+            "disk_ok": disk.disk_ok,
+            "media_ingest": disk.media_ingest,
             "mcp_http": mcp_http_enabled(),
             "mcp_path": "/mcp" if mcp_http_enabled() else None,
         }
@@ -188,6 +202,8 @@ async def health_details(_auth: AuthContext = Depends(require_auth)) -> JSONResp
     s = get_settings()
     from app.services.groq_health import get_groq_llm_status
 
+    disk = get_cached_disk_status(s)
+    disk_state = read_disk_state(s)
     groq_ok, groq_err = get_groq_llm_status()
     usage_alert = None
     try:
@@ -240,6 +256,17 @@ async def health_details(_auth: AuthContext = Depends(require_auth)) -> JSONResp
             "groq_llm_ok": groq_ok,
             "groq_llm_error": groq_err,
             "usage_alert": usage_alert,
+            "disk": {
+                "level": disk.level,
+                "disk_ok": disk.disk_ok,
+                "media_ingest": disk.media_ingest,
+                "disk_free_gb": disk.free_gb,
+                "alert_gb": disk.alert_gb,
+                "short_window_gb": disk.short_window_gb,
+                "hard_gb": disk.hard_gb,
+                "resume_gb": disk.resume_gb,
+                "last_cleanup": disk_state.get("last_summary"),
+            },
             "web_ready": True,
             "mcp_http": mcp_http_enabled(),
             "mcp_path": "/mcp" if mcp_http_enabled() else None,

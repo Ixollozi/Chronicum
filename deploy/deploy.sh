@@ -55,6 +55,10 @@ log "building web"
 ( cd web && npm ci && npm run build )
 
 log "restarting services"
+if [ -f /etc/systemd/system/chronicum-media-cleanup.service ] && [ -d deploy/systemd ]; then
+  $SUDO cp deploy/systemd/chronicum-media-*.service deploy/systemd/chronicum-media-*.timer /etc/systemd/system/
+  $SUDO systemctl daemon-reload
+fi
 for svc in "${SERVICES[@]}"; do
   $SUDO systemctl restart "$svc"
 done

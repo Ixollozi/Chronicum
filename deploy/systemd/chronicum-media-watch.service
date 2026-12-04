@@ -1,0 +1,27 @@
+[Unit]
+Description=Chronicum disk space guard and emergency media cleanup
+After=chronicum-backend.service
+
+[Service]
+Type=oneshot
+User=chronicum
+Group=chronicum
+WorkingDirectory=/opt/chronicum/backend
+EnvironmentFile=/opt/chronicum/backend/.env
+Environment=PYTHONUNBUFFERED=1
+
+# Shares /run/chronicum-media/cleanup.lock so watch and cleanup never run concurrently.
+RuntimeDirectory=chronicum-media
+ExecStart=/usr/bin/flock -n /run/chronicum-media/cleanup.lock /opt/chronicum/.venv/bin/python -m app.cli_media watch
+SuccessExitStatus=1
+SyslogIdentifier=chronicum-media-watch
+
+Nice=15
+IOSchedulingClass=idle
+CPUWeight=20
+MemoryMax=200M
+TimeoutStartSec=10min
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full

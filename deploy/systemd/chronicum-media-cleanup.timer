@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily Chronicum media retention cleanup (04:30 Asia/Tashkent)
+
+[Timer]
+# Server clock is UTC (23:30 UTC = 04:30 Asia/Tashkent).
+OnCalendar=*-*-* 23:30:00
+RandomizedDelaySec=15min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
