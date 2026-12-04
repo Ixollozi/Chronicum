@@ -32,7 +32,7 @@ export default function ClientsPage() {
     try {
       const c = await client.createClient({ display_name: name.trim() });
       setName("");
-      window.location.href = `/clients/${c.id}`;
+      window.location.href = `/clients/${encodeURIComponent(c.id)}`;
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {

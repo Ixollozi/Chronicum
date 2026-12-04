@@ -17,6 +17,8 @@ import {
   normalizeMaterialLinks,
   type MaterialDetail,
 } from "@/lib/api";
+import { formatMaterialError } from "@/lib/errorFormat";
+import { sanitizeExternalUrl } from "@/lib/security";
 
 const SOURCE_LABEL: Record<string, string> = {
   youtube: "YouTube",
@@ -215,10 +217,15 @@ export default function MaterialPage() {
     }
   }
 
-  if (error) {
+  const formattedLoadErr = error ? formatMaterialError(error)?.summary || error : null;
+  const formattedActionErr = actionErr
+    ? formatMaterialError(actionErr)?.summary || actionErr
+    : null;
+
+  if (formattedLoadErr) {
     return (
       <div className="archive-empty animate-fade">
-        <p className="text-[var(--warn)]">{error}</p>
+        <p className="text-[var(--warn)]">{formattedLoadErr}</p>
         <Link href="/archive" className="card-btn card-btn-accent mt-5">
           ← В архив
         </Link>
@@ -296,7 +303,9 @@ export default function MaterialPage() {
                   : undefined
               }
             />
-            {actionErr && <p className="deck-error text-center">{actionErr}</p>}
+            {formattedActionErr && (
+              <p className="deck-error text-center">{formattedActionErr}</p>
+            )}
           </div>
         </div>
       </div>
@@ -401,6 +410,8 @@ export default function MaterialPage() {
     }
   }
 
+  const reprocessErr = m.error_message ? formatMaterialError(m.error_message) : null;
+
   const stageBody = (() => {
     switch (current.id) {
       case "overview":
@@ -417,16 +428,19 @@ export default function MaterialPage() {
                 <span className="deck-meta-chip">{source}</span>
                 {category && <span className="deck-meta-chip">{category}</span>}
                 {dateLabel && <span className="deck-meta-chip">{dateLabel}</span>}
-                {m.source_url && (
-                  <a
-                    href={m.source_url}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="deck-meta-chip link"
-                  >
-                    источник ↗
-                  </a>
-                )}
+                {(() => {
+                  const safeSourceUrl = sanitizeExternalUrl(m.source_url);
+                  return safeSourceUrl ? (
+                    <a
+                      href={safeSourceUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="deck-meta-chip link"
+                    >
+                      источник ↗
+                    </a>
+                  ) : null;
+                })()}
               </div>
               {!!m.tags.length && (
                 <div className="deck-tags">
@@ -469,10 +483,43 @@ export default function MaterialPage() {
                   </div>
                 )}
 
-                {m.error_message && (
+                {reprocessErr && (
                   <div className="deck-reprocess-warn" role="status">
-                    <p className="deck-kicker">Повторная обработка не завершилась</p>
-                    <p className="deck-reprocess-warn-text">{m.error_message}</p>
+                    <p className="deck-kicker">
+                      {reprocessErr.isRateLimit
+                        ? "Повторная обработка отложена: лимит ИИ"
+                        : "Повторная обработка не завершилась"}
+                    </p>
+                    <p className="deck-reprocess-warn-title">{reprocessErr.title}</p>
+                    <p className="deck-reprocess-warn-text">{reprocessErr.message}</p>
+                    <div className="deck-reprocess-warn-meta">
+                      {reprocessErr.waitHint && (
+                        <span className="mat-proc-err-wait">{reprocessErr.waitHint}</span>
+                      )}
+                      <span className="deck-reprocess-warn-hint">
+                        {reprocessErr.actionHint}
+                      </span>
+                    </div>
+                    <div className="deck-reprocess-warn-actions">
+                      <button
+                        type="button"
+                        className="card-btn card-btn-accent"
+                        disabled={!!busy}
+                        onClick={() =>
+                          void run("retry", () =>
+                            client.retry(m.id).then(() => client.getMaterial(m.id))
+                          )
+                        }
+                      >
+                        {busy === "retry" ? "Запускаю…" : "Повторить обработку"}
+                      </button>
+                    </div>
+                    {reprocessErr.technicalDetails && (
+                      <details className="mat-proc-err-details mt-2.5">
+                        <summary>Технические детали</summary>
+                        <pre>{reprocessErr.technicalDetails}</pre>
+                      </details>
+                    )}
                   </div>
                 )}
               </div>
@@ -668,7 +715,7 @@ export default function MaterialPage() {
                 </button>
               </div>
             )}
-            {actionErr && <p className="deck-error">{actionErr}</p>}
+            {formattedActionErr && <p className="deck-error">{formattedActionErr}</p>}
           </div>
         );
 

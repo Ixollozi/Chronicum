@@ -159,7 +159,7 @@ export default function HomePage() {
       }
       if (res.intent === "batch" || (res.items && res.items.length > 1)) {
         setText("");
-        router.push("/archive?status=queued");
+        router.push(res.already_exists ? "/archive" : "/archive?status=queued");
         return;
       }
       if (res.material_id) {

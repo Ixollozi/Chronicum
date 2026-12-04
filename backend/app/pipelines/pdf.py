@@ -187,12 +187,15 @@ async def _gemini_ocr_page(image_path: str, *, settings: Settings, session=None)
     if session is not None:
         try:
             from app.services.key_pool import acquire_keys
+            from app.services.quotas import QuotaExceededError
 
-            pooled = await acquire_keys(session, "google")
+            pooled = await acquire_keys(session, "google", charge_quota=True)
             api_keys.extend(pk.api_key for pk in pooled if pk.api_key)
+        except QuotaExceededError:
+            raise
         except Exception as exc:
             log.warning("pdf_gemini_pool_lookup_failed", error=str(exc)[:200])
-    if settings.google_ai_api_key.strip() and settings.google_ai_api_key.strip() not in api_keys:
+    elif settings.google_ai_api_key.strip():
         api_keys.append(settings.google_ai_api_key.strip())
 
     if not api_keys:

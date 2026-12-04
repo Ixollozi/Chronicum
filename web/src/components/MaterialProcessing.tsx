@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { useMemo } from "react";
+import { formatMaterialError } from "@/lib/errorFormat";
 
 const STEPS = [
   { id: "queue", label: "В очереди", hint: "Материал принят" },
@@ -49,7 +50,10 @@ export function MaterialProcessing({
   const activeHint =
     visibleSteps[Math.min(active, visibleSteps.length - 1)]?.hint ||
     "Идёт обработка";
-  const cleanError = (errorMessage || "").trim();
+  const formattedError = useMemo(
+    () => (failed ? formatMaterialError(errorMessage) : null),
+    [failed, errorMessage]
+  );
 
   return (
     <div
@@ -67,20 +71,38 @@ export function MaterialProcessing({
         </span>
       </div>
 
-      <p className="mat-proc-kicker">{failed ? "Ошибка обработки" : "Обработка"}</p>
+      <p className="mat-proc-kicker">
+        {failed
+          ? formattedError?.isRateLimit
+            ? "Лимит запросов ИИ"
+            : "Ошибка обработки"
+          : "Обработка"}
+      </p>
       <h1 className="mat-proc-title" style={{ fontFamily: "var(--font-display)" }}>
-        {failed ? "Не удалось разобрать" : visibleSteps[Math.min(active, visibleSteps.length - 1)]?.label || "Собираю карточку"}
+        {failed
+          ? formattedError?.title || "Не удалось разобрать"
+          : visibleSteps[Math.min(active, visibleSteps.length - 1)]?.label || "Собираю карточку"}
       </h1>
       <p className="mat-proc-sub">
         {failed
-          ? "Разбор остановился с ошибкой. Можно запустить обработку заново."
+          ? formattedError?.message ||
+            "Разбор остановился с ошибкой. Можно запустить обработку заново."
           : activeHint}
       </p>
 
-      {failed && cleanError && (
-        <p className="mat-proc-err" title={cleanError}>
-          {cleanError}
-        </p>
+      {failed && formattedError && (
+        <div className="mat-proc-err">
+          {formattedError.waitHint && (
+            <p className="mat-proc-err-wait">{formattedError.waitHint}</p>
+          )}
+          <p className="mat-proc-err-hint">{formattedError.actionHint}</p>
+          {formattedError.technicalDetails && (
+            <details className="mat-proc-err-details">
+              <summary>Технические детали</summary>
+              <pre>{formattedError.technicalDetails}</pre>
+            </details>
+          )}
+        </div>
       )}
 
       <div className="mat-proc-meta">
@@ -122,7 +144,7 @@ export function MaterialProcessing({
             disabled={retryBusy}
             onClick={onRetry}
           >
-            {retryBusy ? "Запускаю…" : "Повторить"}
+            {retryBusy ? "Запускаю…" : "Повторить обработку"}
           </button>
         )}
       </div>

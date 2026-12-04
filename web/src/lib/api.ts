@@ -263,9 +263,16 @@ export type CookiesStatus = {
   writable: boolean;
 };
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8010";
+import { createAuthClient, DEV_LOGGED_OUT_KEY } from "@/lib/authFlow";
+import { assertSafeApiPath, resolveClientApiBaseUrl } from "@/lib/security";
+
+const API_URL = resolveClientApiBaseUrl(process.env.NEXT_PUBLIC_API_URL, {
+  direct: process.env.NEXT_PUBLIC_API_DIRECT === "true",
+});
 const TOKEN_KEY = "chronicum_token";
 export const AUTH_CHANGED_EVENT = "chronicum:auth-changed";
+
+let memoryToken = "";
 
 function notifyAuthChanged(reason?: string) {
   if (typeof window === "undefined") return;
@@ -273,25 +280,64 @@ function notifyAuthChanged(reason?: string) {
 }
 
 export function apiBaseUrl(): string {
-  return API_URL.replace(/\/$/, "");
+  return API_URL ? API_URL.replace(/\/$/, "") : "/api";
+}
+
+export function apiPath(path: string): string {
+  const safePath = assertSafeApiPath(path);
+  return `${API_URL}${safePath}`;
 }
 
 export function getToken(): string {
   if (typeof window === "undefined") return "";
-  // Session only from localStorage after Google login — never from NEXT_PUBLIC_* env
-  // (that would bake the admin token into the browser bundle).
-  return localStorage.getItem(TOKEN_KEY) || "";
+  if (memoryToken) return memoryToken;
+  // Session token is kept in memory + sessionStorage (never persisted in localStorage
+  // or baked via NEXT_PUBLIC_*). One-time migration purges any legacy localStorage entry.
+  try {
+    const sess = window.sessionStorage.getItem(TOKEN_KEY) || "";
+    if (sess) {
+      memoryToken = sess;
+      return sess;
+    }
+    const legacy = window.localStorage.getItem(TOKEN_KEY) || "";
+    if (legacy) {
+      memoryToken = legacy;
+      window.sessionStorage.setItem(TOKEN_KEY, legacy);
+      window.localStorage.removeItem(TOKEN_KEY);
+      return legacy;
+    }
+  } catch {
+    return memoryToken;
+  }
+  return "";
 }
 
 export function setToken(token: string) {
   if (typeof window === "undefined") return;
-  localStorage.setItem(TOKEN_KEY, token);
+  const clean = token.trim();
+  memoryToken = clean;
+  try {
+    window.sessionStorage.setItem(TOKEN_KEY, clean);
+    window.sessionStorage.removeItem(DEV_LOGGED_OUT_KEY);
+    window.localStorage.removeItem(TOKEN_KEY);
+  } catch {
+    // Fallback to in-memory session when storage is unavailable
+  }
   notifyAuthChanged("login");
 }
 
 export function clearToken(reason = "logout") {
   if (typeof window === "undefined") return;
-  localStorage.removeItem(TOKEN_KEY);
+  memoryToken = "";
+  try {
+    window.sessionStorage.removeItem(TOKEN_KEY);
+    window.localStorage.removeItem(TOKEN_KEY);
+    if (reason === "logout") {
+      window.sessionStorage.setItem(DEV_LOGGED_OUT_KEY, "1");
+    }
+  } catch {
+    // Ignore storage errors on clear
+  }
   notifyAuthChanged(reason);
 }
 
@@ -321,12 +367,16 @@ export async function verifyToken(candidate: string): Promise<void> {
 }
 
 export function googleLoginUrl(): string {
-  return `${apiBaseUrl()}/api/auth/google`;
+  return apiPath("/api/auth/google");
 }
+
+export const authClient = createAuthClient({ baseUrl: API_URL, getToken });
 
 export type AuthMe = {
   id: string | null;
   email: string | null;
+  username?: string | null;
+  has_password?: boolean;
   name: string | null;
   picture_url: string | null;
   is_admin: boolean;
@@ -374,16 +424,17 @@ function isPublicApiPath(path: string): boolean {
 }
 
 async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const safePath = assertSafeApiPath(path);
   const headers = new Headers(init.headers || {});
   const token = getToken();
-  if (!token && !isPublicApiPath(path)) {
+  if (!token && !isPublicApiPath(safePath)) {
     throw new AuthRequiredError();
   }
   if (token) headers.set("Authorization", `Bearer ${token}`);
   if (!(init.body instanceof FormData) && !headers.has("Content-Type") && init.body) {
     headers.set("Content-Type", "application/json");
   }
-  const res = await fetch(`${API_URL}${path}`, { ...init, headers, cache: "no-store" });
+  const res = await fetch(`${API_URL}${safePath}`, { ...init, headers, cache: "no-store" });
   if (!res.ok) {
     if (res.status === 401) {
       clearToken("unauthorized");
@@ -398,7 +449,11 @@ async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
           detail = data.detail.map((d: { msg?: string }) => d.msg || JSON.stringify(d)).join("; ");
         else detail = JSON.stringify(data);
       } catch {
-        detail = body;
+        const trimmed = body.trim();
+        const looksHtml = /^<!doctype\s+html|^<html[\s>]|<\/html>\s*$/i.test(trimmed);
+        detail = looksHtml
+          ? `Сервер временно недоступен (HTTP ${res.status}). Повторите попытку.`
+          : trimmed.slice(0, 300);
       }
     }
     if (detail === "Missing Bearer token") throw new AuthRequiredError();
@@ -421,11 +476,14 @@ export const client = {
   },
   materialsBusy: () =>
     api<{ queued: number; processing: number; total: number }>("/api/materials/busy"),
-  getMaterial: (id: string) => api<MaterialDetail>(`/api/materials/${id}`),
+  getMaterial: (id: string) => api<MaterialDetail>(`/api/materials/${encodeURIComponent(id)}`),
   deleteMaterial: (id: string) =>
-    api<{ deleted: string[]; missing: string[]; count: number }>(`/api/materials/${id}`, {
-      method: "DELETE",
-    }),
+    api<{ deleted: string[]; missing: string[]; count: number }>(
+      `/api/materials/${encodeURIComponent(id)}`,
+      {
+        method: "DELETE",
+      }
+    ),
   deleteMaterials: (ids: string[]) =>
     api<{ deleted: string[]; missing: string[]; count: number }>("/api/materials/delete", {
       method: "POST",
@@ -455,12 +513,12 @@ export const client = {
   graph: (opts?: { light?: boolean }) =>
     api<GraphPayload>(opts?.light ? "/api/graph?light=true" : "/api/graph"),
   createNote: (text: string) =>
-    api<{ id: string; status: string; message: string }>("/api/materials/note", {
+    api<{ id: string; status: string; message: string; already_exists?: boolean; items?: ComposerBatchItem[] }>("/api/materials/note", {
       method: "POST",
       body: JSON.stringify({ text }),
     }),
   createUrl: (url: string) =>
-    api<{ id: string; status: string; message: string }>("/api/materials/url", {
+    api<{ id: string; status: string; message: string; already_exists?: boolean; items?: ComposerBatchItem[] }>("/api/materials/url", {
       method: "POST",
       body: JSON.stringify({ url }),
     }),
@@ -475,13 +533,14 @@ export const client = {
     });
   },
   updateScore: (id: string, score: number, reason?: string) =>
-    api<MaterialDetail>(`/api/materials/${id}/score`, {
+    api<MaterialDetail>(`/api/materials/${encodeURIComponent(id)}/score`, {
       method: "PATCH",
       body: JSON.stringify({ score, reason: reason || undefined }),
     }),
-  retry: (id: string) => api<{ id: string }>(`/api/materials/${id}/retry`, { method: "POST" }),
+  retry: (id: string) =>
+    api<{ id: string }>(`/api/materials/${encodeURIComponent(id)}/retry`, { method: "POST" }),
   processFull: (id: string) =>
-    api<{ id: string }>(`/api/materials/${id}/process-full`, { method: "POST" }),
+    api<{ id: string }>(`/api/materials/${encodeURIComponent(id)}/process-full`, { method: "POST" }),
   categories: () => api<{ id: number; name: string }[]>("/api/categories"),
   createCategory: (name: string) =>
     api<{ id: number; name: string }>("/api/categories", {
@@ -532,12 +591,18 @@ export const client = {
       `/api/settings/keys/check?provider=${encodeURIComponent(provider)}`,
       { method: "POST" }
     ),
-  digest: (id: string) => api<MaterialDetail>(`/api/materials/${id}/digest`, { method: "POST" }),
-  explain: (id: string) => api<MaterialDetail>(`/api/materials/${id}/explain`, { method: "POST" }),
-  evaluate: (id: string) => api<MaterialDetail>(`/api/materials/${id}/evaluate`, { method: "POST" }),
-  opinion: (id: string) => api<MaterialDetail>(`/api/materials/${id}/opinion`, { method: "POST" }),
-  moments: (id: string) => api<MaterialDetail>(`/api/materials/${id}/moments`, { method: "POST" }),
-  momentUrl: (id: string, filename: string) => `${API_URL}/api/materials/${id}/moments/${filename}`,
+  digest: (id: string) =>
+    api<MaterialDetail>(`/api/materials/${encodeURIComponent(id)}/digest`, { method: "POST" }),
+  explain: (id: string) =>
+    api<MaterialDetail>(`/api/materials/${encodeURIComponent(id)}/explain`, { method: "POST" }),
+  evaluate: (id: string) =>
+    api<MaterialDetail>(`/api/materials/${encodeURIComponent(id)}/evaluate`, { method: "POST" }),
+  opinion: (id: string) =>
+    api<MaterialDetail>(`/api/materials/${encodeURIComponent(id)}/opinion`, { method: "POST" }),
+  moments: (id: string) =>
+    api<MaterialDetail>(`/api/materials/${encodeURIComponent(id)}/moments`, { method: "POST" }),
+  momentUrl: (id: string, filename: string) =>
+    `${API_URL}/api/materials/${encodeURIComponent(id)}/moments/${encodeURIComponent(filename)}`,
   listClients: (q?: string) =>
     api<ClientCard[]>(`/api/clients${q ? `?q=${encodeURIComponent(q)}` : ""}`),
   createClient: (body: {
@@ -546,28 +611,40 @@ export const client = {
     context_line?: string;
   }) =>
     api<ClientCard>("/api/clients", { method: "POST", body: JSON.stringify(body) }),
-  getClient: (id: string) => api<ClientDetail>(`/api/clients/${id}`),
+  getClient: (id: string) => api<ClientDetail>(`/api/clients/${encodeURIComponent(id)}`),
   updateClient: (id: string, body: Record<string, unknown>) =>
-    api<ClientCard>(`/api/clients/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
+    api<ClientCard>(`/api/clients/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
   appendClientMessage: (id: string, body: string, refresh_summary = false) =>
-    api<ClientDetail>(`/api/clients/${id}/messages`, {
+    api<ClientDetail>(`/api/clients/${encodeURIComponent(id)}/messages`, {
       method: "POST",
       body: JSON.stringify({ body, refresh_summary, source: "web" }),
     }),
   pastePreview: (id: string, text: string) =>
-    api<{ count: number; speakers: string[]; messages: unknown[] }>(`/api/clients/${id}/paste/preview`, {
-      method: "POST",
-      body: JSON.stringify({ text }),
-    }),
+    api<{ count: number; speakers: string[]; messages: unknown[] }>(
+      `/api/clients/${encodeURIComponent(id)}/paste/preview`,
+      {
+        method: "POST",
+        body: JSON.stringify({ text }),
+      }
+    ),
   pasteCommit: (id: string, text: string, speaker_roles: Record<string, string> = {}) =>
-    api<ClientDetail & { added: number; skipped_duplicates: number }>(`/api/clients/${id}/paste`, {
-      method: "POST",
-      body: JSON.stringify({ text, speaker_roles, source: "web" }),
-    }),
+    api<ClientDetail & { added: number; skipped_duplicates: number }>(
+      `/api/clients/${encodeURIComponent(id)}/paste`,
+      {
+        method: "POST",
+        body: JSON.stringify({ text, speaker_roles, source: "web" }),
+      }
+    ),
   refreshClientSummary: (id: string) =>
-    api<ClientCard>(`/api/clients/${id}/summary/refresh`, { method: "POST" }),
+    api<ClientCard>(`/api/clients/${encodeURIComponent(id)}/summary/refresh`, { method: "POST" }),
   patchMaterial: (id: string, body: Record<string, unknown>) =>
-    api<MaterialDetail>(`/api/materials/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
+    api<MaterialDetail>(`/api/materials/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
   getClientContext: (q: string) =>
     api<ClientContextPack>(`/api/clients/resolve/context?q=${encodeURIComponent(q)}`),
   searchFeedback: (query: string, useful: boolean) =>
@@ -586,7 +663,7 @@ export const client = {
       body: JSON.stringify({ label: label || null }),
     }),
   revokeAuthToken: (id: string) =>
-    api<{ ok: boolean }>(`/api/auth/tokens/${id}`, { method: "DELETE" }),
+    api<{ ok: boolean }>(`/api/auth/tokens/${encodeURIComponent(id)}`, { method: "DELETE" }),
 };
 
 export type ClientCard = {

@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse, urlunparse
 
 # Canonical name → match patterns (lowercase)
 _BRAND_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
@@ -277,9 +277,9 @@ class HarvestedResources:
     def prompt_block(self) -> str:
         if not self.tools and not self.links:
             return ""
-        lines = ["SCREEN RESOURCES (must use in tools/links/digest when relevant):"]
+        lines = ["SCREEN RESOURCES:"]
         if self.tools:
-            lines.append("tools/brands: " + ", ".join(self.tools))
+            lines.append("tools: " + ", ".join(self.tools))
         if self.links:
             urls = [str(x.get("url") or "") for x in self.links if x.get("url")]
             lines.append("links: " + ", ".join(urls))
@@ -545,6 +545,9 @@ def normalize_brand_names(text: str) -> str:
     return normalize_asr_glitches(text or "")
 
 
+_SLUG_REJECT_PATH_OWNERS = {"master", "main", "trunk", "develop", "dev", "readme", "docs", "src"}
+
+
 def _looks_like_github_slug(owner: str, repo: str) -> bool:
     o = (owner or "").strip()
     r = (repo or "").strip()
@@ -556,6 +559,11 @@ def _looks_like_github_slug(owner: str, repo: str) -> bool:
     if "." in o or "github" in o.lower():
         return False
     if o.isdigit() or r.isdigit():
+        return False
+    if o.lower() in _SLUG_REJECT_PATH_OWNERS:
+        return False
+    # Short all-caps pairs are abbreviations (CI/CD, TCP/IP, I/O, B2B/B2C), not repos
+    if len(o) <= 6 and len(r) <= 6 and o.upper() == o and r.upper() == r:
         return False
     if re.fullmatch(r"\d{1,2}[-./]\d{1,2}([./]\d{2,4})?", o) or re.fullmatch(
         r"\d{1,2}[-./]\d{1,2}([./]\d{2,4})?", r
@@ -626,7 +634,192 @@ def normalize_url(url: str) -> str:
         if not re.match(r"^(?:www\.)?[a-z0-9][-a-z0-9.]*\.[a-z]{2,}(?:/.*)?$", u, re.I):
             return ""
         u = "https://" + u.lstrip("/")
-    return u
+    return strip_url_tracking(u)
+
+
+_TRACKING_PARAMS = frozenset(
+    {
+        "fbclid", "gclid", "dclid", "gbraid", "wbraid", "yclid", "ysclid", "msclkid", "ttclid", "twclid",
+        "igshid", "igsh", "mc_cid", "mc_eid", "_hsenc", "_hsmi", "mkt_tok", "vero_id", "rb_clickid",
+        "erid", "oly_anon_id", "oly_enc_id", "ref_src", "ref_url", "s_kwcid", "_openstat", "cmpid",
+    }
+)
+_YOUTUBE_HOSTS = {"youtube.com", "m.youtube.com", "music.youtube.com", "youtube-nocookie.com"}
+_YOUTUBE_NOISE_PARAMS = frozenset({"si", "feature", "pp", "list", "index", "start_radio", "t_ads"})
+# Redirect wrappers whose real target sits in a query param (the target is always preferred)
+_WRAPPER_TARGET_PARAMS = {
+    "l.facebook.com": ("u",),
+    "lm.facebook.com": ("u",),
+    "l.instagram.com": ("u",),
+    "away.vk.com": ("to",),
+    "vk.com": ("to",),
+    "www.google.com": ("q", "url"),
+    "google.com": ("q", "url"),
+    "tglink.io": ("url", "u", "to", "target", "redirect"),
+    "t.umblr.com": ("z",),
+}
+# Hosts that are opaque redirects: the target is only known after a network hop (verify.py)
+REDIRECT_WRAPPER_HOSTS = frozenset({"tglink.io"})
+
+
+def _is_tracking_param(name: str) -> bool:
+    n = (name or "").lower()
+    return n in _TRACKING_PARAMS or n.startswith("utm_")
+
+
+def strip_url_tracking(url: str) -> str:
+    """Drop click-tracking params (fbclid, utm_*, erid, …) and unwrap redirect wrappers.
+
+    Content params (`v=`, `id=`, page numbers) are kept. A wrapper without a readable target
+    (bare `tglink.io/<id>`) is left as is apart from tracking params.
+    """
+    u = (url or "").strip()
+    if not u or "://" not in u:
+        return u
+    try:
+        p = urlparse(u)
+    except ValueError:
+        return u
+    host = (p.hostname or "").lower()
+    if not host:
+        return u
+    targets = _WRAPPER_TARGET_PARAMS.get(host)
+    if targets and p.query:
+        wrapper_path_ok = host != "vk.com" or p.path.startswith("/away")
+        wrapper_path_ok = wrapper_path_ok and (host not in {"google.com", "www.google.com"} or p.path == "/url")
+        if wrapper_path_ok:
+            for part in p.query.split("&"):
+                k, _, v = part.partition("=")
+                if k in targets and v:
+                    inner = unquote(v)
+                    if re.match(r"^https?://", inner, re.I):
+                        return strip_url_tracking(inner)
+    if not p.query:
+        return u
+    is_yt = host.removeprefix("www.") in _YOUTUBE_HOSTS or host == "youtu.be"
+    kept: list[str] = []
+    changed = False
+    for part in p.query.split("&"):
+        if not part:
+            changed = True
+            continue
+        name = part.partition("=")[0]
+        low = name.lower()
+        if _is_tracking_param(low) or (is_yt and low in _YOUTUBE_NOISE_PARAMS):
+            changed = True
+            continue
+        kept.append(part)
+    if not changed:
+        return u
+    return urlunparse(p._replace(query="&".join(kept)))
+
+
+_DONATE_HOSTS = (
+    "boosty.to", "patreon.com", "buymeacoffee.com", "ko-fi.com", "donationalerts.com", "donatepay.ru",
+    "donatello.to", "paypal.me", "sponsr.ru", "cloudtips.ru",
+)
+_DONATE_PATH_SEGS = {"donate", "donation", "donations", "donat", "support-us"}
+_YT_CHANNEL_FIRST_SEGS = {"channel", "c", "user", "feed", "results", "hashtag", "playlist", "about", "shorts_shelf"}
+_GITHUB_PATH_ARTIFACT_SEGS = {
+    "archive", "releases", "zipball", "tarball", "blob", "tree", "raw", "commit", "commits", "wiki",
+}
+
+
+def _host_in(host: str, hosts: tuple[str, ...]) -> bool:
+    return any(host == h or host.endswith("." + h) for h in hosts)
+
+
+def _link_footer_signal(url: str) -> bool:
+    """Donation / playlist / channel-page links: marks a YouTube description footer."""
+    try:
+        p = urlparse(url)
+    except ValueError:
+        return False
+    host = (p.hostname or "").lower().removeprefix("www.")
+    segs = [s for s in (p.path or "").lower().split("/") if s]
+    if _host_in(host, _DONATE_HOSTS):
+        return True
+    if any(s in _DONATE_PATH_SEGS for s in segs):
+        return True
+    if host in _YOUTUBE_HOSTS:
+        if not segs:
+            return True
+        if segs[0].startswith("@") or segs[0] in _YT_CHANNEL_FIRST_SEGS:
+            return True
+    return False
+
+
+def _is_youtube_video_url(url: str) -> bool:
+    try:
+        p = urlparse(url)
+    except ValueError:
+        return False
+    host = (p.hostname or "").lower().removeprefix("www.")
+    segs = [s for s in (p.path or "").split("/") if s]
+    if host == "youtu.be":
+        return bool(segs)
+    if host in _YOUTUBE_HOSTS:
+        return bool(segs) and (segs[0] in {"watch", "live", "shorts", "embed"})
+    return False
+
+
+def is_footer_noise_url(url: str) -> bool:
+    """Links that never belong on a card: donations, playlists, channel pages/footers."""
+    return _link_footer_signal(url)
+
+
+def _github_parts(url: str) -> list[str] | None:
+    try:
+        p = urlparse(url)
+    except ValueError:
+        return None
+    if (p.hostname or "").lower().removeprefix("www.") != "github.com":
+        return None
+    return [s for s in (p.path or "").split("/") if s]
+
+
+def drop_artifact_links(links: list[dict[str, str]]) -> list[dict[str, str]]:
+    """Set-level cleanup of link groups.
+
+    - github.com/<repo>/archive (path artifact of `<owner>/<repo>/archive/main.zip`) is not a repo
+    - a repo cut mid-word by OCR/ASR (`Owner/agent-r`) is dropped when the same owner has the
+      full `Owner/agent-reach` in the set (a verified repo is always kept)
+    - donation / playlist / channel-footer links are dropped; when such a footer is present,
+      bare links to *other* YouTube videos from the same description are dropped too
+    """
+    if not links:
+        return links
+    gh: list[tuple[dict[str, str], list[str]]] = []
+    for li in links:
+        parts = _github_parts(li.get("url") or "")
+        if parts is not None and len(parts) >= 2:
+            gh.append((li, parts))
+    full_repos: dict[str, set[str]] = {}
+    for _li, parts in gh:
+        full_repos.setdefault(parts[0].lower(), set()).add(parts[1].lower())
+
+    footer = any(_link_footer_signal(li.get("url") or "") for li in links)
+    out: list[dict[str, str]] = []
+    for li in links:
+        url = li.get("url") or ""
+        if _link_footer_signal(url):
+            continue
+        if footer and _is_youtube_video_url(url):
+            continue
+        parts = _github_parts(url)
+        if parts is not None and len(parts) == 2:
+            owner, repo = parts[0].lower(), parts[1].lower()
+            if repo in _GITHUB_PATH_ARTIFACT_SEGS:
+                continue
+            if li.get("verified") != "yes" and (li.get("source") or "") in {"ocr", "speech", ""}:
+                # Cut mid-word (`agent-r` of `agent-reach`); `agent` vs `agent-kit` are two real repos
+                if any(
+                    len(r) > len(repo) and r.startswith(repo) and r[len(repo)] not in "-_."
+                    for r in full_repos.get(owner, ())
+                ):
+                    continue
+        out.append(li)
+    return out
 
 
 def link_key(url: str) -> str:
@@ -735,7 +928,7 @@ def merge_link_items(*groups: list[Any]) -> list[dict[str, str]]:
                 cur["verified"] = link["verified"]
                 if link.get("http_status") is not None:
                     cur["http_status"] = link["http_status"]
-    return [by_key[k] for k in order]
+    return drop_artifact_links([by_key[k] for k in order])
 
 
 def _edit_distance(a: str, b: str) -> int:

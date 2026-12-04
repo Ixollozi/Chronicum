@@ -8,7 +8,7 @@ from app.logging_setup import get_logger
 log = get_logger(__name__)
 
 
-async def extract_image_text(path: str) -> str:
+async def extract_image_text(path: str, *, session=None) -> str:
     def _ocr() -> str:
         try:
             from app.services.local_ocr import ocr_image_file
@@ -26,9 +26,12 @@ async def extract_image_text(path: str) -> str:
     # Vision transcription when OCR is thin/garbled (RapidOCR mangles Cyrillic
     # on designed slides — vision reads them exactly, URLs included)
     if len(ocr_text) < 120:
-        from app.ai.vision import transcribe_image_text
+        from app.ai.vision import describe_image, transcribe_image_text
 
-        vision_text = await transcribe_image_text(path, get_settings())
+        settings = get_settings()
+        vision_text = await transcribe_image_text(path, settings, session=session)
+        if not vision_text:
+            vision_text = await describe_image(path, settings, session=session)
         if vision_text and len(vision_text) > len(ocr_text):
             parts.append(f"[Vision]\n{vision_text}")
 

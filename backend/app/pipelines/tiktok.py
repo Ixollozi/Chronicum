@@ -2,17 +2,29 @@ from __future__ import annotations
 
 import json
 import re
+import threading
+import time
 from pathlib import Path
 
+from app.logging_setup import get_logger
+from app.net_safety import guarded_sync_client_kwargs, validate_public_http_url_sync
 from app.pipelines.browser_cookies import netscape_cookies_for_host
 from app.pipelines.media_bundle import MediaBundle
 
+log = get_logger(__name__)
+
 _IMAGE_POST = re.compile(r'"imagePost"\s*:\s*\{')
 _PHOTO_PATH = re.compile(r"/photo/(\d+)", re.I)
+_ITEM_ID_RE = re.compile(r"/(?:video|photo)/(\d+)", re.I)
+_TIKWM_API_URL = "https://www.tikwm.com/api/"
 _CHROME_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 )
+
+
+def is_tiktok_photo_url(url: str) -> bool:
+    return bool(_PHOTO_PATH.search(url or ""))
 
 
 def ytdlp_tiktok_url(url: str) -> str:
@@ -113,10 +125,11 @@ def _urls_from_image_post(post: dict) -> list[str]:
     return urls
 
 
-def fetch_tiktok_html(url: str, *, cookies_file: str = "") -> str:
+def fetch_tiktok_html(url: str, *, cookies_file: str = "", timeout: float = 20.0) -> str:
     """Browser-like GET; curl_cffi impersonation beats plain httpx against TikTok WAF."""
     headers = {"User-Agent": _CHROME_UA, "Referer": "https://www.tiktok.com/"}
     cookies = netscape_cookies_for_host(cookies_file, "tiktok.com") if cookies_file else {}
+    validate_public_http_url_sync(url)
     try:
         from curl_cffi import requests as creq
 
@@ -125,7 +138,7 @@ def fetch_tiktok_html(url: str, *, cookies_file: str = "") -> str:
             impersonate="chrome120",
             headers=headers,
             cookies=cookies or None,
-            timeout=45,
+            timeout=timeout,
             allow_redirects=True,
         )
         resp.raise_for_status()
@@ -134,23 +147,265 @@ def fetch_tiktok_html(url: str, *, cookies_file: str = "") -> str:
         import httpx
 
         with httpx.Client(
-            follow_redirects=True,
-            timeout=45.0,
-            headers=headers,
-            cookies=cookies,
+            **guarded_sync_client_kwargs(
+                follow_redirects=True,
+                timeout=timeout,
+                headers=headers,
+                cookies=cookies,
+            )
         ) as client:
             resp = client.get(url)
             resp.raise_for_status()
             return resp.text or ""
 
 
-def download_tiktok_images(url: str, out_dir: Path, *, cookies_file: str = "") -> MediaBundle:
+_TIKWM_LOCK = threading.Lock()
+_TIKWM_LAST_CALL = 0.0
+_TIKWM_MIN_INTERVAL_SEC = 1.5
+
+
+def _post_tikwm_once(url: str, *, timeout: float, headers: dict[str, str]) -> dict:
+    """Single POST to TikWM API; prefers curl_cffi (Chrome TLS), falls back to httpx."""
+    try:
+        from curl_cffi import requests as creq
+
+        resp = creq.post(
+            _TIKWM_API_URL,
+            data={"url": url, "hd": "1"},
+            impersonate="chrome120",
+            headers=headers,
+            timeout=timeout,
+            allow_redirects=True,
+        )
+        resp.raise_for_status()
+        return resp.json()
+    except Exception:
+        import httpx
+
+        with httpx.Client(
+            **guarded_sync_client_kwargs(
+                follow_redirects=True,
+                timeout=httpx.Timeout(connect=15.0, read=timeout, write=15.0, pool=15.0),
+                headers=headers,
+            )
+        ) as client:
+            resp = client.post(_TIKWM_API_URL, data={"url": url, "hd": "1"})
+            resp.raise_for_status()
+            return resp.json()
+
+
+def fetch_tiktok_tikwm(url: str, *, timeout: float = 30.0) -> dict:
+    """Fetch TikTok photo/video metadata & direct CDN URLs via TikWM JSON API.
+
+    Serialized with a module lock + 1.5s pacing because TikWM's free API enforces
+    a strict 1 req/sec limit and stalls concurrent requests from the same IP.
+    """
+    global _TIKWM_LAST_CALL
+
+    validate_public_http_url_sync(url)
+    validate_public_http_url_sync(_TIKWM_API_URL)
+    headers = {
+        "User-Agent": _CHROME_UA,
+        "Accept": "application/json, text/plain, */*",
+    }
+    last_err = "tikwm empty response"
+    for attempt in range(3):
+        with _TIKWM_LOCK:
+            wait = _TIKWM_MIN_INTERVAL_SEC - (time.monotonic() - _TIKWM_LAST_CALL)
+            if wait > 0:
+                time.sleep(wait)
+            _TIKWM_LAST_CALL = time.monotonic()
+            try:
+                payload = _post_tikwm_once(url, timeout=timeout, headers=headers)
+            except Exception as exc:
+                last_err = str(exc) or exc.__class__.__name__
+                if attempt < 2:
+                    time.sleep(1.5)
+                    continue
+                raise RuntimeError(f"tikwm request failed: {last_err}") from exc
+            finally:
+                _TIKWM_LAST_CALL = time.monotonic()
+
+        if isinstance(payload, dict) and payload.get("code") == 0 and isinstance(payload.get("data"), dict):
+            return payload["data"]
+        msg = str((payload or {}).get("msg") or "unknown error")
+        last_err = f"tikwm code={payload.get('code') if isinstance(payload, dict) else '?'}: {msg}"
+        if attempt < 2 and ("limit" in msg.lower() or "busy" in msg.lower() or "try again" in msg.lower()):
+            time.sleep(1.6)
+            continue
+        break
+    raise RuntimeError(last_err)
+
+
+def _download_image_urls(
+    urls: list[str],
+    out_dir: Path,
+    *,
+    headers: dict[str, str],
+    max_images: int = 20,
+    per_image_timeout: float = 20.0,
+    total_timeout: float = 90.0,
+) -> list[str]:
+    import httpx
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    html = fetch_tiktok_html(url, cookies_file=cookies_file)
+    deadline = time.monotonic() + max(15.0, float(total_timeout))
+    paths: list[str] = []
+    capped = [u for u in urls if isinstance(u, str) and u.startswith("http")][:max_images]
+
+    with httpx.Client(
+        **guarded_sync_client_kwargs(
+            follow_redirects=True,
+            timeout=httpx.Timeout(connect=10.0, read=per_image_timeout, write=10.0, pool=10.0),
+            headers=headers,
+        )
+    ) as client:
+        for i, src in enumerate(capped, start=1):
+            if time.monotonic() >= deadline:
+                log.warning("tiktok_photo_total_timeout", downloaded=len(paths), total=len(capped))
+                break
+            dest = out_dir / f"tt_photo_{i:02d}.jpg"
+            try:
+                validate_public_http_url_sync(src)
+                resp = client.get(src)
+                resp.raise_for_status()
+                dest.write_bytes(resp.content)
+                if dest.stat().st_size > 400:
+                    paths.append(str(dest))
+                    continue
+            except Exception as e:
+                log.warning("tiktok_photo_httpx_retry", idx=i, error=str(e)[:160])
+            # Fallback to curl_cffi for strict TikTok CDN nodes
+            try:
+                from curl_cffi import requests as creq
+
+                validate_public_http_url_sync(src)
+                cresp = creq.get(src, impersonate="chrome120", headers=headers, timeout=per_image_timeout)
+                cresp.raise_for_status()
+                dest.write_bytes(cresp.content)
+                if dest.stat().st_size > 400:
+                    paths.append(str(dest))
+            except Exception as e:
+                log.warning("tiktok_photo_slide_failed", idx=i, error=str(e)[:160])
+    return paths
+
+
+def download_tiktok_tikwm(
+    url: str,
+    out_dir: Path,
+    *,
+    want_video: bool = True,
+    max_images: int = 20,
+    timeout: float = 30.0,
+    total_timeout: float = 90.0,
+) -> MediaBundle:
+    """Download TikTok photo carousel or muxed video+audio via TikWM API."""
+    import httpx
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    data = fetch_tiktok_tikwm(url, timeout=timeout)
+
+    raw_title = str(data.get("title") or "").strip()
+    author = data.get("author") if isinstance(data.get("author"), dict) else {}
+    author_name = str(author.get("nickname") or author.get("unique_id") or "").strip()
+    title = (raw_title[:120] if raw_title else f"TikTok {author_name}".strip()) or "tiktok"
+    caption = raw_title[:2000]
+    if author_name and author_name.lower() not in caption.lower():
+        caption = f"@{author_name}: {caption}".strip(": ") if caption else f"@{author_name}"
+    duration = float(data.get("duration") or 0)
+
+    images = data.get("images")
+    if isinstance(images, list) and images:
+        headers = {"User-Agent": _CHROME_UA, "Referer": "https://www.tiktok.com/"}
+        paths = _download_image_urls(
+            [str(u) for u in images if u],
+            out_dir,
+            headers=headers,
+            max_images=max_images,
+            per_image_timeout=timeout,
+            total_timeout=total_timeout,
+        )
+        if not paths:
+            raise RuntimeError("TikTok photo (tikwm): не удалось скачать слайды")
+        log.info("tiktok_tikwm_photo_ok", slides=len(paths), title=title[:80])
+        return MediaBundle(title=title, duration=0.0, image_paths=paths, caption=caption)
+
+    if not want_video:
+        raise RuntimeError("TikTok photo (tikwm): пост не содержит слайдов")
+
+    # Prefer `play` first — TikWM `play` is reliably muxed H.264 + AAC; fallback to hdplay/wmplay
+    video_urls = [
+        str(data.get(k) or "").strip()
+        for k in ("play", "hdplay", "wmplay")
+        if str(data.get(k) or "").strip().startswith("http")
+    ]
+    if not video_urls:
+        raise RuntimeError("TikTok video (tikwm): URL видео не найден")
+
+    m_id = _ITEM_ID_RE.search(url or "")
+    item_id = m_id.group(1) if m_id else str(data.get("id") or "video")
+    dest = out_dir / f"tikwm_{item_id}.mp4"
+    headers = {"User-Agent": _CHROME_UA, "Referer": "https://www.tikwm.com/"}
+    last_err: Exception | None = None
+    for v_url in video_urls:
+        try:
+            validate_public_http_url_sync(v_url)
+            with httpx.Client(
+                **guarded_sync_client_kwargs(
+                    follow_redirects=True,
+                    timeout=httpx.Timeout(connect=15.0, read=60.0, write=15.0, pool=15.0),
+                    headers=headers,
+                )
+            ) as client:
+                with client.stream("GET", v_url) as resp:
+                    resp.raise_for_status()
+                    with dest.open("wb") as fh:
+                        for chunk in resp.iter_bytes(chunk_size=131072):
+                            if chunk:
+                                fh.write(chunk)
+            if dest.exists() and dest.stat().st_size > 4096:
+                log.info(
+                    "tiktok_tikwm_video_ok",
+                    path=str(dest),
+                    size_kb=dest.stat().st_size // 1024,
+                    duration=duration,
+                )
+                return MediaBundle(
+                    title=title,
+                    duration=duration,
+                    video_paths=[str(dest)],
+                    caption=caption,
+                )
+        except Exception as e:
+            last_err = e
+            log.warning("tiktok_tikwm_video_stream_failed", url=v_url[:80], error=str(e)[:180])
+            try:
+                dest.unlink(missing_ok=True)
+            except OSError:
+                pass
+    raise RuntimeError(f"TikTok video (tikwm): не удалось скачать видео ({last_err})")
+
+
+def download_tiktok_images(
+    url: str,
+    out_dir: Path,
+    *,
+    cookies_file: str = "",
+    timeout: float = 20.0,
+) -> MediaBundle:
+    """Download TikTok photo-post/carousel slides via TikWM first, then HTML fallback."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    tikwm_err: Exception | None = None
+    try:
+        return download_tiktok_tikwm(url, out_dir, want_video=False, timeout=timeout)
+    except Exception as e:
+        tikwm_err = e
+        log.warning("tiktok_photo_tikwm_fallback_html", url=url[:120], error=str(e)[:200])
+
+    html = fetch_tiktok_html(url, cookies_file=cookies_file, timeout=timeout)
     urls = parse_tiktok_image_urls(html)
     if not urls:
-        raise RuntimeError("TikTok photo: imagePost не найден")
+        raise RuntimeError(f"TikTok photo: imagePost не найден (tikwm: {tikwm_err})")
     title = "tiktok photo"
     og = re.search(
         r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']',
@@ -159,29 +414,22 @@ def download_tiktok_images(url: str, out_dir: Path, *, cookies_file: str = "") -
     )
     if og:
         title = og.group(1)[:120]
+    caption = ""
+    og_desc = re.search(
+        r'<meta[^>]+(?:property=["\']og:description["\']|name=["\']description["\'])[^>]+content=["\']([^"\']+)["\']',
+        html,
+        re.I,
+    )
+    if og_desc:
+        caption = og_desc.group(1)[:2000]
     headers = {"User-Agent": _CHROME_UA, "Referer": "https://www.tiktok.com/"}
-    paths: list[str] = []
-    try:
-        from curl_cffi import requests as creq
-
-        for i, src in enumerate(urls, start=1):
-            dest = out_dir / f"tt_photo_{i}.jpg"
-            resp = creq.get(src, impersonate="chrome120", headers=headers, timeout=45)
-            resp.raise_for_status()
-            dest.write_bytes(resp.content)
-            if dest.stat().st_size > 400:
-                paths.append(str(dest))
-    except Exception:
-        import httpx
-
-        with httpx.Client(follow_redirects=True, timeout=45.0, headers=headers) as client:
-            for i, src in enumerate(urls, start=1):
-                dest = out_dir / f"tt_photo_{i}.jpg"
-                resp = client.get(src)
-                resp.raise_for_status()
-                dest.write_bytes(resp.content)
-                if dest.stat().st_size > 400:
-                    paths.append(str(dest))
+    paths = _download_image_urls(
+        urls,
+        out_dir,
+        headers=headers,
+        per_image_timeout=timeout,
+        total_timeout=90.0,
+    )
     if not paths:
         raise RuntimeError("TikTok photo: файлы пустые")
-    return MediaBundle(title=title, image_paths=paths)
+    return MediaBundle(title=title, image_paths=paths, caption=caption)

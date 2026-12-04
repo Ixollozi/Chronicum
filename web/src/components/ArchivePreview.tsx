@@ -9,6 +9,8 @@ import {
   formatShortDate,
 } from "@/components/MaterialRow";
 import { client, type MaterialDetail, type MaterialListItem } from "@/lib/api";
+import { formatMaterialError } from "@/lib/errorFormat";
+import { sanitizeExternalUrl } from "@/lib/security";
 
 export function ArchivePreview({
   item,
@@ -77,6 +79,9 @@ export function ArchivePreview({
   }
 
   const currentStatus = detail?.processing_status ?? item.processing_status;
+  const formattedError =
+    currentStatus === "failed" ? formatMaterialError(detail?.error_message) : null;
+  const formattedFetchErr = err ? formatMaterialError(err)?.summary || err : null;
   const source = SOURCE_LABEL[item.source_type] || item.source_type;
   const category = cleanMetaPart(item.category);
   const dateLabel = formatShortDate(item.created_at);
@@ -130,8 +135,8 @@ export function ArchivePreview({
             <div className="archive-skeleton h-4 w-4/6" />
             <div className="archive-skeleton mt-6 h-20 w-full" />
           </div>
-        ) : err ? (
-          <p className="mt-5 text-sm text-[var(--warn)]">{err}</p>
+        ) : formattedFetchErr ? (
+          <p className="mt-5 text-sm text-[var(--warn)]">{formattedFetchErr}</p>
         ) : (
           <>
             {digest ? (
@@ -139,9 +144,29 @@ export function ArchivePreview({
                 {digest}
               </p>
             ) : currentStatus === "failed" ? (
-              <p className="mt-4 rounded-xl border border-[color-mix(in_srgb,var(--warn)_35%,var(--line))] bg-[color-mix(in_srgb,var(--warn)_8%,transparent)] p-3.5 text-sm leading-relaxed text-[var(--warn)]">
-                {detail?.error_message || "Не удалось разобрать материал. Откройте карточку и нажмите «Повторить»."}
-              </p>
+              <div className="mt-4 rounded-xl border border-[color-mix(in_srgb,var(--warn)_35%,var(--line))] bg-[color-mix(in_srgb,var(--warn)_8%,transparent)] p-3.5 text-sm leading-relaxed">
+                <p className="font-medium text-[var(--warn)]">
+                  {formattedError?.title || "Не удалось разобрать материал"}
+                </p>
+                <p className="mt-1 text-[color-mix(in_srgb,var(--ink)_86%,var(--muted))]">
+                  {formattedError?.message ||
+                    "Откройте карточку и повторите обработку."}
+                </p>
+                {formattedError?.waitHint && (
+                  <p className="mat-proc-err-wait mt-2">{formattedError.waitHint}</p>
+                )}
+                {formattedError?.actionHint && (
+                  <p className="mt-2 text-xs text-[var(--muted)]">
+                    {formattedError.actionHint}
+                  </p>
+                )}
+                {formattedError?.technicalDetails && (
+                  <details className="mat-proc-err-details mt-2.5">
+                    <summary>Технические детали</summary>
+                    <pre>{formattedError.technicalDetails}</pre>
+                  </details>
+                )}
+              </div>
             ) : currentStatus === "queued" || currentStatus === "processing" ? (
               <p className="mt-4 text-sm leading-relaxed text-[var(--muted)]">
                 {currentStatus === "queued" ? "Материал в очереди на обработку…" : "Материал сейчас обрабатывается…"}
@@ -211,19 +236,22 @@ export function ArchivePreview({
             className="card-btn card-btn-accent"
             onClick={() => onRetry(item.id)}
           >
-            {retrying ? "Повторяю…" : "Повторить"}
+            {retrying ? "Повторяю…" : "Повторить обработку"}
           </button>
         )}
-        {item.source_url && (
-          <a
-            href={item.source_url}
-            target="_blank"
-            rel="noreferrer"
-            className="card-btn"
-          >
-            Источник
-          </a>
-        )}
+        {(() => {
+          const safeSourceUrl = sanitizeExternalUrl(item.source_url);
+          return safeSourceUrl ? (
+            <a
+              href={safeSourceUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="card-btn"
+            >
+              Источник
+            </a>
+          ) : null;
+        })()}
         {onDelete && (
           <button
             type="button"

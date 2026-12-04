@@ -1,4 +1,4 @@
-const CACHE_NAME = "chronicum-shell-v2";
+const CACHE_NAME = "chronicum-shell-v4";
 const PRECACHE_URLS = ["/", "/archive", "/graph", "/settings", "/site.webmanifest"];
 
 self.addEventListener("install", (event) => {
@@ -28,6 +28,7 @@ self.addEventListener("fetch", (event) => {
   if (url.origin !== self.location.origin) return;
   if (
     url.pathname.startsWith("/api/") ||
+    url.pathname.startsWith("/auth/") ||
     url.pathname.startsWith("/health") ||
     url.pathname === "/mcp" ||
     url.pathname.startsWith("/mcp/")

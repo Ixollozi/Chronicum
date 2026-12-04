@@ -104,6 +104,8 @@ docker compose up --build -d
 - Безопасность и авторизация: `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI`, `JWT_SECRET`, `JWT_TTL_DAYS`, `WEB_ORIGIN`, `ALLOW_ADMIN_TOKEN`, `WEB_API_TOKEN`, `SECRETS_ENCRYPTION_KEY`, `ALLOW_QUERY_TOKEN`, `TELEGRAM_ALLOW_PUBLIC`, `CORS_ORIGINS`, `ALLOW_PLACEHOLDER_SECRETS=false` для не-dev окружений.
 - MCP stdio-клиент: `CHRONICUM_API_URL`, `CHRONICUM_TOKEN`.
 
+Ротация утёкших или просто старых API-ключей (Google / Groq): [`docs/KEY_ROTATION.md`](docs/KEY_ROTATION.md).
+
 ## Backup
 
 Lite (SQLite):

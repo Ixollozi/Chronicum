@@ -4,6 +4,7 @@ import Link from "next/link";
 import { FormEvent, useCallback, useEffect, useState } from "react";
 import { useParams } from "next/navigation";
 import { client, type ClientDetail } from "@/lib/api";
+import { compactClientCardPayload, normalizePromptText } from "@/lib/promptPayload";
 
 export default function ClientThreadPage() {
   const params = useParams();
@@ -37,10 +38,11 @@ export default function ClientThreadPage() {
 
   async function onAppend(e: FormEvent) {
     e.preventDefault();
-    if (!body.trim() || !id) return;
+    const cleaned = normalizePromptText(body);
+    if (!cleaned || !id) return;
     setBusy(true);
     try {
-      setData(await client.appendClientMessage(id, body.trim(), false));
+      setData(await client.appendClientMessage(id, cleaned, false));
       setBody("");
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -66,11 +68,14 @@ export default function ClientThreadPage() {
     if (!id) return;
     setBusy(true);
     try {
-      await client.updateClient(id, {
-        aliases: aliases.split(",").map((s) => s.trim()).filter(Boolean),
-        context_line: contextLine,
-        canon_facts: canon,
-      });
+      await client.updateClient(
+        id,
+        compactClientCardPayload({
+          aliasesText: aliases,
+          contextLine,
+          canonFacts: canon,
+        })
+      );
       await load();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -80,15 +85,16 @@ export default function ClientThreadPage() {
   }
 
   async function onPaste() {
-    if (!id || !paste.trim()) return;
+    const cleaned = normalizePromptText(paste);
+    if (!id || !cleaned) return;
     setBusy(true);
     try {
-      const prev = await client.pastePreview(id, paste.trim());
+      const prev = await client.pastePreview(id, cleaned);
       const roles: Record<string, string> = {};
       for (const s of prev.speakers || []) {
         roles[s] = s === data?.display_name ? "client" : "other";
       }
-      const res = await client.pasteCommit(id, paste.trim(), roles);
+      const res = await client.pasteCommit(id, cleaned, roles);
       setData(res);
       setPaste("");
       setError(null);

@@ -2,9 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { getToken } from "@/lib/api";
-
-const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8010";
+import { apiPath, getToken } from "@/lib/api";
 
 export type MomentItem = {
   t_sec: number;
@@ -61,7 +59,7 @@ export function MomentsGallery({
           if (!fname) return null;
           try {
             const res = await fetch(
-              `${API_URL}/api/materials/${materialId}/moments/${encodeURIComponent(fname)}`,
+              apiPath(`/api/materials/${materialId}/moments/${encodeURIComponent(fname)}`),
               { headers: { Authorization: `Bearer ${getToken()}` } }
             );
             if (!res.ok) return null;

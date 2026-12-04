@@ -15,6 +15,8 @@ import {
   type TagItem,
   type TagStatusValue,
 } from "@/lib/api";
+import { ChangePasswordCard } from "@/components/ChangePasswordCard";
+import { sanitizeImageUrl } from "@/lib/security";
 import {
   IDE_RULE,
   apiOrigin,
@@ -26,6 +28,7 @@ import {
   vscodeMcpJsonSnippet,
   windsurfSnippet,
 } from "@/lib/mcpConnect";
+import { compactPersonalProfilePayload } from "@/lib/promptPayload";
 
 const emptyProfile = (): PersonalProfile => ({
   role: "",
@@ -148,14 +151,6 @@ const CONTEXT_FIELDS = {
     placeholder: "Упаковать офферы, ускорить монтаж Reels, наладить базу знаний…",
   },
 };
-
-function linesToList(text: string): string[] {
-  return text
-    .replace(/\r/g, "\n")
-    .split(/[\n,]+/)
-    .map((s) => s.trim())
-    .filter(Boolean);
-}
 
 function listToLines(items: string[] | undefined): string {
   return (items || []).join("\n");
@@ -365,14 +360,14 @@ export default function SettingsPage() {
     setProfileSaved(null);
     try {
       const next = await client.patchSettings({
-        personal_profile: {
-          role: role.trim(),
-          goals: linesToList(goalsText),
-          focuses: linesToList(focusesText),
-          anti_focuses: linesToList(antiText),
+        personal_profile: compactPersonalProfilePayload({
+          role,
+          goalsText,
+          focusesText,
+          antiText,
           horizon,
-          current_priorities: priorities.trim(),
-        },
+          priorities,
+        }),
       });
       setSettings(next);
       syncProfileDraft(next.personal_profile);
@@ -441,26 +436,35 @@ export default function SettingsPage() {
         <div className="settings-account" aria-label="Аккаунт Google">
           {me ? (
             <>
-              {me.picture_url ? (
-                // eslint-disable-next-line @next/next/no-img-element
-                <img
-                  src={me.picture_url}
-                  alt=""
-                  width={44}
-                  height={44}
-                  className="settings-account-avatar"
-                />
-              ) : (
-                <div className="settings-account-avatar settings-account-avatar--fallback" aria-hidden="true">
-                  {(me.name || me.email || "?").slice(0, 1).toUpperCase()}
-                </div>
-              )}
+              {(() => {
+                const safeAvatarUrl = sanitizeImageUrl(me.picture_url);
+                return safeAvatarUrl ? (
+                  // eslint-disable-next-line @next/next/no-img-element
+                  <img
+                    src={safeAvatarUrl}
+                    alt=""
+                    width={44}
+                    height={44}
+                    referrerPolicy="no-referrer"
+                    className="settings-account-avatar"
+                  />
+                ) : (
+                  <div className="settings-account-avatar settings-account-avatar--fallback" aria-hidden="true">
+                    {(me.name || me.username || me.email || "?").slice(0, 1).toUpperCase()}
+                  </div>
+                );
+              })()}
               <div className="settings-account-main">
                 <p className="settings-account-name">
-                  {me.name || (me.is_admin ? "Admin / Dev" : "—")}
+                  {me.name || me.username || (me.is_admin ? "Admin / Dev" : "—")}
                 </p>
                 <p className="settings-account-email">
-                  {me.email || (me.is_admin ? "WEB_API_TOKEN (bootstrap)" : "без email")}
+                  {me.email ||
+                    (me.is_admin
+                      ? "WEB_API_TOKEN (bootstrap)"
+                      : me.username
+                        ? "вход по логину и паролю"
+                        : "без email")}
                 </p>
               </div>
               <div className="settings-account-actions">
@@ -495,6 +499,17 @@ export default function SettingsPage() {
             </p>
           )}
         </div>
+
+        {me && me.id && !me.is_admin ? (
+          <ChangePasswordCard
+            username={me.username}
+            email={me.email}
+            hasPassword={me.has_password}
+            onPasswordSet={() => {
+              loadAccount().catch(() => undefined);
+            }}
+          />
+        ) : null}
 
       <div className="settings-chrome">
         <div
@@ -936,7 +951,7 @@ export default function SettingsPage() {
               <a
                 href="https://console.groq.com/keys"
                 target="_blank"
-                rel="noreferrer"
+                rel="noopener noreferrer"
                 className="settings-inline-link settings-keys-ext"
               >
                 Получить ключ →
@@ -945,7 +960,7 @@ export default function SettingsPage() {
               <a
                 href="https://aistudio.google.com/apikey"
                 target="_blank"
-                rel="noreferrer"
+                rel="noopener noreferrer"
                 className="settings-inline-link settings-keys-ext"
               >
                 Получить ключ →

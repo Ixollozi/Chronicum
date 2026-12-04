@@ -277,6 +277,7 @@ class EnqueueResponse(BaseModel):
     status: str
     message: str
     already_exists: bool = False
+    items: list[ComposerBatchItem] = Field(default_factory=list)
 
 
 class MaterialsBusyResponse(BaseModel):

@@ -9,6 +9,7 @@ from pathlib import Path
 import httpx
 
 from app.logging_setup import get_logger
+from app.net_safety import guarded_sync_client_kwargs
 from app.pipelines.browser_cookies import cookie_header, netscape_cookies_for_host
 from app.pipelines.media_bundle import MediaBundle
 
@@ -200,7 +201,7 @@ def download_instagram_public(
     assets: list[tuple[str, str]] = []
     headers, jar = _apply_cookies(_headers(), cookies_file)
 
-    with httpx.Client(follow_redirects=True, timeout=45.0, headers=headers, cookies=jar) as client:
+    with httpx.Client(**guarded_sync_client_kwargs(follow_redirects=True, timeout=45.0, headers=headers, cookies=jar)) as client:
         pages = [url]
         if shortcode != "media":
             pages.append(f"https://www.instagram.com/p/{shortcode}/embed/captioned/")

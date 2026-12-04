@@ -5,67 +5,235 @@ Offline or timeout degrades to verified=unknown — never blocks processing.
 
 from __future__ import annotations
 
+import re
 import time
+from html import unescape
 from urllib.parse import urlparse
 
 import httpx
+
+from app.net_safety import UnsafeURLError, guarded_async_client_kwargs
 
 _CACHE: dict[str, tuple[float, dict]] = {}
 _TTL = 24 * 3600
 
 
+_TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title\s*>", re.IGNORECASE | re.DOTALL)
+_MAX_HTML_BYTES = 64 * 1024
+_MAX_TITLE_CHARS = 200
+
+# Soft-404: the server answers 200 but the page itself says "not found".
+_SOFT_404_RE = re.compile(
+    r"^\s*(?:oops!?\s*)?(?:error\s*)?404\b|"
+    r"^\s*(?:oops!?\s*)?(?:page\s+)?not\s+found\b|"
+    r"^\s*(?:ошибка\s*404|страница\s+не\s+найдена|404\s+страница)",
+    re.IGNORECASE,
+)
+# Bot walls / interstitials: the title says nothing about the real page.
+_BLOCKED_TITLE_RE = re.compile(
+    r"just\s+a\s+moment|attention\s+required|access\s+denied|are\s+you\s+a\s+robot|"
+    r"verify\s+you\s+are\s+human|captcha|log\s*in|sign\s*in|вход\b|forbidden",
+    re.IGNORECASE,
+)
+_TITLE_TOKEN_RE = re.compile(r"[0-9a-zа-яё]{3,}")
+_TITLE_NOISE = {
+    "the", "and", "for", "with", "from", "github", "youtube", "http", "https", "www", "com",
+    "page", "home", "official", "site", "website", "blog", "docs", "что", "как", "для", "это",
+}
+
+
+def extract_html_title(html: str) -> str | None:
+    """First `<title>` of an HTML fragment: unescaped, whitespace-collapsed, length-capped."""
+    m = _TITLE_RE.search(html or "")
+    if not m:
+        return None
+    title = re.sub(r"\s+", " ", unescape(m.group(1))).strip()
+    return title[:_MAX_TITLE_CHARS] or None
+
+
+def classify_page_title(title: str | None) -> str:
+    """`ok` | `soft_404` | `blocked` | `none` for a fetched page title."""
+    if not title:
+        return "none"
+    if _BLOCKED_TITLE_RE.search(title):
+        return "blocked"
+    if _SOFT_404_RE.search(title):
+        return "soft_404"
+    return "ok"
+
+
+def _title_tokens(s: str) -> set[str]:
+    return {t for t in _TITLE_TOKEN_RE.findall((s or "").lower()) if t not in _TITLE_NOISE}
+
+
+def title_match(expected: str | None, page_title: str | None, *, url: str = "") -> str:
+    """Does the fetched `<title>` plausibly belong to the link the card claims?
+
+    `yes` — shared meaningful token (or compact containment); `no` — both sides have
+    meaningful tokens and nothing overlaps; `unknown` — nothing to compare (empty/generic
+    label, label that is just the URL, blocked page). Never raises.
+    """
+    if not expected or not page_title:
+        return "unknown"
+    exp = expected.strip()
+    if not exp or exp.lower().startswith(("http://", "https://")) or exp == url:
+        return "unknown"
+    if classify_page_title(page_title) == "blocked":
+        return "unknown"
+    exp_tokens, page_tokens = _title_tokens(exp), _title_tokens(page_title)
+    if not exp_tokens or not page_tokens:
+        return "unknown"
+    if exp_tokens & page_tokens:
+        return "yes"
+    ce, cp = _compact(exp), _compact(page_title)
+    if ce and cp and (ce in cp or cp in ce):
+        return "yes"
+    # Prefix overlap handles inflection / suffix noise (bragjs vs brag, cursor vs cursors).
+    for a in exp_tokens:
+        for b in page_tokens:
+            if len(a) >= 4 and len(b) >= 4 and (a.startswith(b) or b.startswith(a)):
+                return "yes"
+    return "no"
+
+
+async def _read_html_title(client: httpx.AsyncClient, url: str) -> tuple[int, str | None]:
+    """GET with streaming; reads at most 64 KB of HTML. Returns (status, page title or None)."""
+    async with client.stream("GET", url, headers={"User-Agent": "chronicum-verify", "Accept": "text/html,*/*;q=0.5"}) as r:
+        status = r.status_code
+        ctype = (r.headers.get("content-type") or "").lower()
+        if status >= 400 or ("html" not in ctype and ctype):
+            return status, None
+        buf = bytearray()
+        async for chunk in r.aiter_bytes():
+            buf.extend(chunk)
+            if len(buf) >= _MAX_HTML_BYTES or b"</title" in bytes(buf).lower():
+                break
+        html = bytes(buf[:_MAX_HTML_BYTES]).decode(r.encoding or "utf-8", errors="replace")
+        return status, extract_html_title(html)
+
+
+async def _follow_redirect(url: str, *, timeout: float = 5.0) -> str | None:
+    """Final URL after redirects (no body read); None when the hop fails."""
+    try:
+        async with httpx.AsyncClient(**guarded_async_client_kwargs(timeout=timeout, follow_redirects=True)) as client:
+            async with client.stream("GET", url, headers={"User-Agent": "chronicum-verify"}) as r:
+                return str(r.url)
+    except Exception:
+        return None
+
+
 async def verify_url(url: str, *, timeout: float = 5.0) -> dict:
+    """Check a link and read its title.
+
+    Result keys: `verified` (yes/no/unknown), `http_status`, `page_title` (GitHub repo
+    API name/description or the page's `<title>`), `title_status` (ok/soft_404/blocked/none).
+    A 200 page whose title says "404 / not found" is reported `verified="no"`.
+    """
+    from app.services.resources import REDIRECT_WRAPPER_HOSTS, strip_url_tracking
+
     now = time.time()
     hit = _CACHE.get(url)
     if hit and now - hit[0] < _TTL:
         return dict(hit[1])
-    result = {"verified": "unknown", "http_status": None}
+    result: dict = {"verified": "unknown", "http_status": None, "page_title": None, "title_status": "none"}
     try:
         p = urlparse(url)
         host = (p.netloc or "").lower().removeprefix("www.")
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
-            if host == "github.com":
-                parts = [x for x in p.path.split("/") if x]
-                if len(parts) >= 2:
-                    r = await client.get(
-                        f"https://api.github.com/repos/{parts[0]}/{parts[1]}",
-                        headers={"Accept": "application/vnd.github+json", "User-Agent": "chronicum-verify"},
-                    )
-                    result = {
-                        "verified": "yes" if r.status_code == 200 else ("no" if r.status_code == 404 else "unknown"),
-                        "http_status": r.status_code,
-                    }
-                else:
-                    r = await client.head(url)
-                    result = {"verified": "yes" if r.status_code < 400 else "unknown", "http_status": r.status_code}
-            else:
-                r = await client.head(url)
-                if r.status_code >= 400:
-                    r = await client.get(url)
+        if host in REDIRECT_WRAPPER_HOSTS:
+            # tglink.io/<id> and similar: the archive should keep the real target, not the tracker hop
+            final = await _follow_redirect(url, timeout=timeout)
+            final_host = (urlparse(final).netloc or "").lower().removeprefix("www.") if final else ""
+            if final and final_host and final_host not in REDIRECT_WRAPPER_HOSTS:
+                inner = await verify_url(strip_url_tracking(final), timeout=timeout)
+                result = {**inner, "final_url": strip_url_tracking(final)}
+                _CACHE[url] = (now, result)
+                return dict(result)
+        async with httpx.AsyncClient(**guarded_async_client_kwargs(timeout=timeout, follow_redirects=True)) as client:
+            parts = [x for x in p.path.split("/") if x]
+            if host == "github.com" and len(parts) >= 2:
+                r = await client.get(
+                    f"https://api.github.com/repos/{parts[0]}/{parts[1]}",
+                    headers={"Accept": "application/vnd.github+json", "User-Agent": "chronicum-verify"},
+                )
+                if r.status_code in {403, 429}:
+                    # API rate limit: the HTML repo page still answers 404 for truncated slugs
+                    page_status, _ = await _read_html_title(client, f"https://github.com/{parts[0]}/{parts[1]}")
+                    if page_status == 404:
+                        r = httpx.Response(404)
+                page_title = None
+                if r.status_code == 200:
+                    try:
+                        data = r.json() or {}
+                        full = str(data.get("full_name") or "").strip()
+                        desc = str(data.get("description") or "").strip()
+                        page_title = (f"{full}: {desc}" if full and desc else full or None)
+                        page_title = page_title[:_MAX_TITLE_CHARS] if page_title else None
+                    except Exception:
+                        page_title = None
                 result = {
-                    "verified": "yes" if r.status_code < 400 else ("no" if r.status_code == 404 else "unknown"),
+                    "verified": "yes" if r.status_code == 200 else ("no" if r.status_code == 404 else "unknown"),
                     "http_status": r.status_code,
+                    "page_title": page_title,
+                    "title_status": classify_page_title(page_title),
                 }
+            else:
+                status, page_title = await _read_html_title(client, url)
+                title_status = classify_page_title(page_title)
+                if status < 400:
+                    verified = "no" if title_status == "soft_404" else "yes"
+                else:
+                    verified = "no" if status == 404 else "unknown"
+                result = {
+                    "verified": verified,
+                    "http_status": status,
+                    "page_title": page_title,
+                    "title_status": title_status,
+                }
+    except UnsafeURLError:
+        # Private / loopback / metadata targets are never fetched and are not valid public links.
+        result = {"verified": "no", "http_status": None, "page_title": None, "title_status": "none"}
     except Exception:
-        result = {"verified": "unknown", "http_status": None}
+        result = {"verified": "unknown", "http_status": None, "page_title": None, "title_status": "none"}
     _CACHE[url] = (now, result)
     return dict(result)
 
 
 async def verify_links(links: list[dict], *, concurrency: int = 6) -> list[dict]:
+    """Verify each link; adds `page_title`, `title_status` and `title_match` (vs the card's link title)."""
     import asyncio
 
-    items = [li for li in (links or []) if str(li.get("url") or "").strip()]
+    from app.services.resources import is_footer_noise_url, link_key, strip_url_tracking
+
+    items: list[dict] = []
+    for li in links or []:
+        url = strip_url_tracking(str(li.get("url") or "").strip())
+        if not url or is_footer_noise_url(url):
+            continue
+        items.append({**li, "url": url})
     if not items:
         return []
     sem = asyncio.Semaphore(max(1, concurrency))
 
     async def _one(li: dict) -> dict:
         async with sem:
-            res = await verify_url(str(li.get("url") or ""))
-            return {**li, **res}
+            url = str(li.get("url") or "")
+            res = dict(await verify_url(url))
+            final_url = res.pop("final_url", None)
+            if final_url:
+                url = final_url
+            tm = title_match(str(li.get("title") or ""), res.get("page_title"), url=url)
+            return {**li, **res, "url": url, "title_match": tm}
 
-    return list(await asyncio.gather(*(_one(li) for li in items)))
+    checked = list(await asyncio.gather(*(_one(li) for li in items)))
+    seen: set[str] = set()
+    out: list[dict] = []
+    for li in checked:
+        key = link_key(str(li.get("url") or "")) or str(li.get("url") or "")
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(li)
+    return out
 
 
 _REPO_CACHE: dict[str, tuple[float, dict | None]] = {}

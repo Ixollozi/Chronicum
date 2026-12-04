@@ -1,0 +1,41 @@
+---
+description: Строгие git-правила Chronicum — write-действия только по прямой команде, fetch + сравнение с origin/main перед push, авторство Ixollozi без атрибуции Cursor, проверки перед push
+alwaysApply: true
+---
+
+# Git Safety — Chronicum (применять ВСЕГДА и ПОЛНОСТЬЮ)
+
+Правило действует без исключений и без частичного соблюдения, в любой ситуации и для любого агента (координатор, воркер, субагент, облако или локально).
+
+## 1. Write-действия только по прямой команде
+
+ЛЮБОЕ git write-действие выполняется ТОЛЬКО по прямой, явной команде пользователя в ТЕКУЩЕМ сообщении:
+
+`git pull`, `git rebase`, `git merge`, `git push`, `git commit` (включая `--amend`), `git reset`, `git clean`, `git checkout` (смена ветки), `git branch -D`, `git stash drop`, `gh pr create/merge/close`, `gh release create`, любой флаг `--force` / `--force-with-lease`.
+
+- «ок», «давай», план или упоминание git в описании задачи — НЕ разрешение.
+- Одно действие = одно подтверждение: разрешение на `commit` не покрывает `push`, `pull` или `rebase`.
+- Read-only команды (`git status`, `git log`, `git diff`, `git show`, `git remote -v`, `git rev-list`) разрешены без спроса.
+
+## 2. Обязательная сверка с origin перед ЛЮБЫМ push
+
+Когда пользователь прямо скомандовал `git push`, СНАЧАЛА:
+
+1. `git fetch origin`
+2. Сравнить локальный `main` с `origin/main`: `git status -sb` и `git rev-list --left-right --count main...origin/main`
+3. Если `behind > 0` (локальный `main` отстаёт) — ОСТАНОВИТЬСЯ: не делать `pull`/`rebase`/`merge` самостоятельно, показать расхождение (какие коммиты на `origin/main`, кто автор, какие файлы) и ждать ОТДЕЛЬНОЙ явной команды пользователя на `pull`/`rebase`/`merge`.
+4. Push допустим только при `behind 0`, строго без `--force`.
+
+## 3. Авторство, ветка, гигиена
+
+- Автор и коммиттер строго `Ixollozi <mirzaezmichka@gmail.com>` (`GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME`, `GIT_COMMITTER_EMAIL`). Ноль атрибуции Cursor: никаких `Cursor Agent`, `cursoragent@cursor.com`, `Co-authored-by`, `Made-with: Cursor` и AI-футеров в авторах, коммиттерах и сообщениях. Перед коммитом отключать агентские хуки (`git -c core.hooksPath= ...`) и проверять `git log -1 --format=fuller`.
+- Единая ветка `main`: без feature-веток и PR, пока пользователь прямо не попросит.
+- В git не попадают секреты и данные: `.env*` (кроме `*.example`), ключи, токены, `data/`, `backups/`, `logs/`, `*.db`, `*.sqlite*`, личные файлы. PAT в URL `remote` и `.git/config` запрещены. Перед коммитом проверять staged-список и сканировать на секреты.
+
+## 4. Обязательные проверки перед push в main
+
+Все должны пройти (0 failed / exit 0), иначе push запрещён:
+
+- Backend: `pytest -q` в `backend/` в чистом окружении (без утечки переменных из `.env`)
+- Frontend (`web/`): `npm run lint`, `npx tsc --noEmit`, `npm run build`
+- После `build` убедиться, что `:8010/health` и `:3000` отвечают HTTP 200 (перезапуск только скрыто через `scripts/start-local.ps1`, без GUI-окон)

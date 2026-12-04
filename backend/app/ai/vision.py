@@ -35,29 +35,87 @@ def _extract_json_obj(text: str) -> dict[str, Any]:
     return {}
 
 
-async def describe_image(path: str, settings: Settings | None = None) -> str:
+_PLACEHOLDER_KEYS = frozenset({"replace_me", "changeme", "xxx", "none", "null"})
+
+
+def _valid_key(raw: str | None) -> str:
+    k = (raw or "").strip()
+    if not k or k.lower() in _PLACEHOLDER_KEYS:
+        return ""
+    return k
+
+
+async def _resolve_provider_keys(provider: str, settings: Settings, session=None) -> list[str]:
+    """Collect candidate API keys from .env settings and DB key_pool (deduplicated)."""
+    keys: list[str] = []
+    seen: set[str] = set()
+    env_key = _valid_key(
+        settings.google_ai_api_key if provider == "google" else settings.groq_api_key
+    )
+    if env_key:
+        keys.append(env_key)
+        seen.add(env_key)
+    if session is not None:
+        try:
+            from app.services.key_pool import acquire_keys
+
+            pooled = await acquire_keys(session, provider)
+            for pk in pooled:
+                k = _valid_key(getattr(pk, "api_key", ""))
+                if k and k not in seen:
+                    keys.append(k)
+                    seen.add(k)
+        except Exception as e:
+            log.debug("vision_key_pool_lookup_failed", provider=provider, error=str(e)[:160])
+    return keys
+
+
+async def _run_vision_prompt(
+    path: str,
+    prompt: str,
+    *,
+    settings: Settings | None = None,
+    session=None,
+    max_tokens: int = 900,
+    log_tag: str = "vision",
+) -> str:
     settings = settings or get_settings()
     p = Path(path)
     if not p.exists():
         return ""
 
-    if settings.google_ai_api_key.strip():
+    for gkey in await _resolve_provider_keys("google", settings, session=session):
         try:
-            return await _gemini_describe(path, settings)
+            out = await _gemini_prompted(path, settings, prompt, max_tokens=max_tokens, api_key=gkey)
+            if out:
+                return out
         except Exception as e:
-            log.warning("gemini_vision_failed", error=str(e)[:300])
+            log.warning(f"gemini_{log_tag}_failed", error=str(e)[:300])
 
-    if settings.groq_api_key.strip() and settings.groq_api_key.strip().lower() not in {
-        "replace_me",
-        "changeme",
-        "xxx",
-    }:
+    for qkey in await _resolve_provider_keys("groq", settings, session=session):
         try:
-            return await _groq_describe(path, settings)
+            out = await _groq_prompted(path, settings, prompt, max_tokens=max_tokens, api_key=qkey)
+            if out:
+                return out
         except Exception as e:
-            log.warning("groq_vision_failed", error=str(e)[:300])
+            log.warning(f"groq_{log_tag}_failed", error=str(e)[:300])
+            # Model deprecated/not found (404) affects every key on this provider — stop retrying
+            if "404" in str(e) or "model_not_found" in str(e).lower():
+                break
 
     return ""
+
+
+async def describe_image(path: str, settings: Settings | None = None, *, session=None) -> str:
+    return await _run_vision_prompt(
+        path,
+        "Concisely describe this image for a knowledge base: visible text, UI labels, diagrams, main idea. "
+        "Use visible text language, else Russian.",
+        settings=settings,
+        session=session,
+        max_tokens=700,
+        log_tag="vision",
+    )
 
 
 async def analyze_moment_frame(
@@ -66,39 +124,26 @@ async def analyze_moment_frame(
     t_sec: float,
     spoken_context: str = "",
     settings: Settings | None = None,
+    session=None,
 ) -> dict[str, Any]:
     """Structured screenshot analysis for key moments."""
     settings = settings or get_settings()
     prompt = (
-        "Ты разбираешь ключевой кадр из видео для личной базы знаний.\n"
-        f"Таймкод: {t_sec:.1f}s.\n"
-        f"Что говорили рядом:\n{(spoken_context or '(нет)')[:1200]}\n\n"
-        "Верни ТОЛЬКО JSON:\n"
-        '{"caption":"конкретно что на экране (UI/схема/шаги/текст)","why":"зачем этот кадр полезен",'
-        '"when_to_apply":"когда применять","visible_text":"весь читаемый текст с экрана",'
-        '"quality":1-5,"junk":false}\n'
-        "junk=true ТОЛЬКО если это голый логотип автора / заставка без текста / интро-аутро CTA "
-        "без учебной пользы / размытие без UI.\n"
-        "junk=false для: титров шагов (#1 #4 музыка), списков брендов/сайтов, UI монтажа, "
-        "экранных формул и списков инструментов — это ХОРОШИЕ кадры.\n"
-        "caption и why — конкретные, без воды. Русский."
+        f"Кадр видео ({t_sec:.1f}s). Речь рядом: {(spoken_context or '—')[:600]}\n"
+        'Верни ТОЛЬКО JSON (русский): {"caption":"что на экране (UI/схема/шаги/текст)",'
+        '"why":"зачем полезен","when_to_apply":"когда применять","visible_text":"текст с экрана","quality":1-5,"junk":false}\n'
+        "junk=true ТОЛЬКО для голого логотипа/заставки/CTA/размытия без UI. "
+        "Титры шагов (#1/#4), списки брендов/сайтов, UI и формулы — junk=false."
     )
 
-    raw = ""
-    if settings.google_ai_api_key.strip():
-        try:
-            raw = await _gemini_prompted(path, settings, prompt)
-        except Exception as e:
-            log.warning("gemini_moment_vision_failed", error=str(e)[:300])
-    if not raw and settings.groq_api_key.strip() and settings.groq_api_key.strip().lower() not in {
-        "replace_me",
-        "changeme",
-        "xxx",
-    }:
-        try:
-            raw = await _groq_prompted(path, settings, prompt)
-        except Exception as e:
-            log.warning("groq_moment_vision_failed", error=str(e)[:300])
+    raw = await _run_vision_prompt(
+        path,
+        prompt,
+        settings=settings,
+        session=session,
+        max_tokens=900,
+        log_tag="moment_vision",
+    )
 
     data = _extract_json_obj(raw) if raw else {}
     caption = str(data.get("caption") or "").strip()
@@ -131,38 +176,26 @@ async def analyze_moment_frame(
     }
 
 
-async def extract_visible_urls(path: str, settings: Settings | None = None) -> list[str]:
+async def extract_visible_urls(
+    path: str, settings: Settings | None = None, *, session=None
+) -> list[str]:
     """Read exact URLs (browser bars, on-screen links) from a frame.
 
     Returns only URLs literally visible — empty list when none/unavailable.
     """
-    settings = settings or get_settings()
-    p = Path(path)
-    if not p.exists():
-        return []
     prompt = (
-        "Look at this video frame. Extract ALL URLs or web addresses visible anywhere "
-        "(browser address bar, tabs, on-screen text, watermarks). "
-        "Copy each address EXACTLY as written, character for character, including "
-        "owner/repo paths (e.g. github.com/someuser/some-repo). "
-        "Do NOT invent, complete or guess any address that is not fully readable. "
-        'Return ONLY JSON: {"urls": ["..."]}. Empty list if no URL is readable.'
+        "Extract ALL clearly visible URLs/domains (address bar, tabs, on-screen text) verbatim, "
+        "including owner/repo paths. Never guess unreadable parts. "
+        'Return ONLY JSON: {"urls":["..."]}.'
     )
-    raw = ""
-    if settings.google_ai_api_key.strip():
-        try:
-            raw = await _gemini_prompted(path, settings, prompt)
-        except Exception as e:
-            log.warning("gemini_url_vision_failed", error=str(e)[:300])
-    if not raw and settings.groq_api_key.strip() and settings.groq_api_key.strip().lower() not in {
-        "replace_me",
-        "changeme",
-        "xxx",
-    }:
-        try:
-            raw = await _groq_prompted(path, settings, prompt)
-        except Exception as e:
-            log.warning("groq_url_vision_failed", error=str(e)[:300])
+    raw = await _run_vision_prompt(
+        path,
+        prompt,
+        settings=settings,
+        session=session,
+        max_tokens=900,
+        log_tag="url_vision",
+    )
     data = _extract_json_obj(raw) if raw else {}
     out: list[str] = []
     for u in data.get("urls") or []:
@@ -173,51 +206,48 @@ async def extract_visible_urls(path: str, settings: Settings | None = None) -> l
     return out[:5]
 
 
-async def transcribe_image_text(path: str, settings: Settings | None = None) -> str:
+async def transcribe_image_text(
+    path: str, settings: Settings | None = None, *, session=None
+) -> str:
     """Full visible-text transcription of a slide/screenshot via vision model."""
-    settings = settings or get_settings()
-    p = Path(path)
-    if not p.exists():
-        return ""
     prompt = (
-        "Transcribe ALL text visible in this image EXACTLY as written, line by line, "
-        "in the original language (Russian/English as shown). Include headings, body text, "
-        "product names, numbers, and every URL (e.g. github.com/owner/repo) character-for-character. "
-        "Do not summarize, translate or add anything. Plain text only, no commentary."
+        "Transcribe ALL visible text verbatim line-by-line (original language), "
+        "including headings, tools, numbers, and exact URLs. Plain text only, no commentary."
     )
-    raw = ""
-    if settings.google_ai_api_key.strip():
-        try:
-            raw = await _gemini_prompted(path, settings, prompt)
-        except Exception as e:
-            log.warning("gemini_transcribe_failed", error=str(e)[:300])
-    if not raw and settings.groq_api_key.strip() and settings.groq_api_key.strip().lower() not in {
-        "replace_me",
-        "changeme",
-        "xxx",
-    }:
-        try:
-            raw = await _groq_prompted(path, settings, prompt)
-        except Exception as e:
-            log.warning("groq_transcribe_failed", error=str(e)[:300])
-    return (raw or "").strip()
+    return await _run_vision_prompt(
+        path,
+        prompt,
+        settings=settings,
+        session=session,
+        max_tokens=900,
+        log_tag="transcribe",
+    )
 
 
 async def _gemini_describe(path: str, settings: Settings) -> str:
     return await _gemini_prompted(
         path,
         settings,
-        "Describe this image for a personal knowledge base. "
-        "Include visible text (transcribe), UI labels, diagrams, and the main idea. "
-        "Respond in the language of any visible text, else Russian. Be concise.",
+        "Concisely describe this image for a knowledge base: visible text, UI labels, diagrams, main idea. "
+        "Use visible text language, else Russian.",
+        max_tokens=700,
     )
 
 
-async def _gemini_prompted(path: str, settings: Settings, prompt: str) -> str:
+async def _gemini_prompted(
+    path: str,
+    settings: Settings,
+    prompt: str,
+    *,
+    max_tokens: int = 900,
+    api_key: str | None = None,
+) -> str:
     import google.generativeai as genai
 
+    key = (api_key or settings.google_ai_api_key or "").strip()
+
     def _run() -> str:
-        genai.configure(api_key=settings.google_ai_api_key)
+        genai.configure(api_key=key)
         model = genai.GenerativeModel(settings.google_ai_model)
         data = Path(path).read_bytes()
         mime = mimetypes.guess_type(path)[0] or "image/jpeg"
@@ -225,7 +255,8 @@ async def _gemini_prompted(path: str, settings: Settings, prompt: str) -> str:
             [
                 prompt,
                 {"mime_type": mime, "data": data},
-            ]
+            ],
+            generation_config={"max_output_tokens": max_tokens},
         )
         return (getattr(resp, "text", None) or "").strip()
 
@@ -236,22 +267,30 @@ async def _groq_describe(path: str, settings: Settings) -> str:
     return await _groq_prompted(
         path,
         settings,
-        "Describe this image for a personal knowledge base. "
-        "Include visible text, UI labels, diagrams, and the main idea. "
-        "Respond in the language of any visible text, else Russian. Be concise.",
+        "Concisely describe this image for a knowledge base: visible text, UI labels, diagrams, main idea. "
+        "Use visible text language, else Russian.",
+        max_tokens=700,
     )
 
 
-async def _groq_prompted(path: str, settings: Settings, prompt: str) -> str:
+async def _groq_prompted(
+    path: str,
+    settings: Settings,
+    prompt: str,
+    *,
+    max_tokens: int = 900,
+    api_key: str | None = None,
+) -> str:
     from groq import AsyncGroq
 
     mime = mimetypes.guess_type(path)[0] or "image/jpeg"
     b64 = base64.b64encode(Path(path).read_bytes()).decode("ascii")
-    client = AsyncGroq(api_key=settings.groq_api_key)
+    client = AsyncGroq(api_key=(api_key or settings.groq_api_key or "").strip())
     model = getattr(settings, "groq_vision_model", None) or "meta-llama/llama-4-maverick-17b-128e-instruct"
     resp = await client.chat.completions.create(
         model=model,
         temperature=0.2,
+        max_tokens=max_tokens,
         messages=[
             {
                 "role": "user",

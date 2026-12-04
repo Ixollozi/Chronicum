@@ -1,9 +1,8 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { getToken } from "@/lib/api";
+import { apiPath, getToken } from "@/lib/api";
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8010";
 const TTS_VOICE_KEY = "chronicum_tts_voice";
 
 type TtsVoice = "svetlana" | "dmitry";
@@ -86,7 +85,7 @@ const VOICE_LABEL: Record<TtsVoice, string> = {
 };
 
 async function fetchTtsBlob(text: string, voice: TtsVoice, signal?: AbortSignal): Promise<Blob> {
-  const res = await fetch(`${API_URL}/api/tts`, {
+  const res = await fetch(apiPath("/api/tts"), {
     method: "POST",
     headers: {
       Authorization: `Bearer ${getToken()}`,
@@ -181,7 +180,7 @@ export function MaterialListen({
 
     (async () => {
       try {
-        const res = await fetch(`${API_URL}/api/materials/${materialId}/audio`, {
+        const res = await fetch(apiPath(`/api/materials/${materialId}/audio`), {
           headers: { Authorization: `Bearer ${getToken()}` },
         });
         if (!res.ok) throw new Error("Аудио недоступно");

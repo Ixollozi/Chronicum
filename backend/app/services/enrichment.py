@@ -6,36 +6,83 @@ import re
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.ai import _extract_json, with_llm_fallback
+from app.ai import _extract_json, compact_text_for_llm, with_llm_fallback
 from app.models import Material
 
 
-def _material_context(m: Material, *, for_teacher: bool = False) -> str:
-    """Card context for enrichment. Teacher mode omits raw_text as fact source."""
-    parts = [
-        f"Title: {m.title or ''}",
-        f"Type: {m.source_type}",
-        f"URL: {m.source_url or ''}",
-        f"Summary: {m.summary or ''}",
-        f"Main idea: {m.main_idea or ''}",
-        f"Digest: {m.digest or ''}",
-        f"Key ideas: {m.key_ideas or []}",
-        f"Takeaways: {m.practical_takeaways or []}",
-        f"Tools (only these product names are allowed): {m.tools or []}",
-        f"Links (only these URLs are allowed): {m.links or []}",
-        f"Score: {m.usefulness_score} — {m.usefulness_reason or ''}",
-        f"Trust: {getattr(m, 'trust_level', None)} / {getattr(m, 'analysis_confidence', None)}",
-    ]
-    if for_teacher:
-        moments = getattr(m, "key_moments", None) or []
-        if moments:
-            parts.append(f"Key moments: {moments[:8]}")
-        parts.append(
-            "RULES: Do not invent tools, repos, numbers, or steps absent from "
-            "Digest/Tools/Links/Moments above. If unknown, say so."
-        )
+def _format_links_compact(links: list | None) -> str:
+    items: list[str] = []
+    for item in links or []:
+        if isinstance(item, dict):
+            u = str(item.get("url") or "").strip()
+            t = str(item.get("title") or "").strip()
+            if u:
+                items.append(f"{u} ({t})" if t else u)
+        elif isinstance(item, str) and item.strip():
+            items.append(item.strip())
+    return "; ".join(items[:15])
+
+
+def _format_moments_compact(moments: list | None) -> str:
+    lines: list[str] = []
+    for km in (moments or [])[:8]:
+        if not isinstance(km, dict):
+            continue
+        ts = km.get("t_sec")
+        ts_str = f"[{int(ts)//60}:{int(ts)%60:02d}] " if isinstance(ts, (int, float)) else ""
+        cap = str(km.get("caption") or "").strip()[:140]
+        quote = str(km.get("quote") or "").strip()[:120]
+        why = str(km.get("why") or "").strip()[:100]
+        piece = " — ".join(p for p in (cap, quote, why) if p)
+        if piece:
+            lines.append(f"{ts_str}{piece}")
+    return "\n".join(lines)
+
+
+def _material_context(m: Material, *, for_teacher: bool = False, mode: str | None = None) -> str:
+    """Compact structured card context for enrichment (omits empty fields and verbose repr)."""
+    eff_mode = mode or ("teacher" if for_teacher else "default")
+    parts: list[str] = [f"Title: {m.title or ''} ({m.source_type})"]
+    if m.source_url:
+        parts.append(f"URL: {m.source_url}")
+    if m.summary:
+        parts.append(f"Summary: {m.summary}")
+    if m.main_idea:
+        parts.append(f"Main idea: {m.main_idea}")
+    if m.digest:
+        parts.append(f"Digest:\n{m.digest}")
+    if m.key_ideas:
+        ideas = "; ".join(str(x).strip() for x in m.key_ideas if str(x).strip())
+        if ideas:
+            parts.append(f"Key ideas: {ideas}")
+    if m.practical_takeaways:
+        tips = "; ".join(str(x).strip() for x in m.practical_takeaways if str(x).strip())
+        if tips:
+            parts.append(f"Takeaways: {tips}")
+    if m.tools:
+        parts.append(f"Tools (allowed): {', '.join(str(t) for t in m.tools if t)}")
+    links_str = _format_links_compact(m.links)
+    if links_str:
+        parts.append(f"Links (allowed): {links_str}")
+    if m.usefulness_score is not None:
+        reason = f" — {m.usefulness_reason}" if m.usefulness_reason else ""
+        parts.append(f"Score: {m.usefulness_score}{reason}")
+
+    if for_teacher or eff_mode == "teacher":
+        moments_str = _format_moments_compact(getattr(m, "key_moments", None))
+        if moments_str:
+            parts.append(f"Moments:\n{moments_str}")
+        parts.append("STRICT: cite ONLY tools/URLs/steps above; never invent.")
     else:
-        parts.append(f"Raw (truncated):\n{(m.raw_text or '')[:20000]}")
+        raw_cap = 2200 if eff_mode == "evaluate" else 5500
+        ocr_cap = 800 if eff_mode == "evaluate" else 1800
+        compacted_raw = compact_text_for_llm(
+            m.raw_text or "",
+            max_chars=raw_cap,
+            max_ocr_chars=ocr_cap,
+        )
+        if compacted_raw:
+            parts.append(f"Source:\n{compacted_raw}")
     return "\n".join(parts)
 
 
@@ -131,6 +178,10 @@ def _ground_explanation(text: str, material: Material) -> str:
         return False
 
     def _segment_ok(seg: str) -> bool:
+        from app.services.processing import is_cta_sentence
+
+        if is_cta_sentence(seg):
+            return False
         return all(_ent_ok(ent) for ent in extract_entities(seg))
 
     _LIST_OR_TABLE = re.compile(r"^\s*(?:[-*+]\s+|\d+[.)]\s+|\|)")
@@ -165,28 +216,35 @@ def _ground_explanation(text: str, material: Material) -> str:
             continue
         if _segment_ok(stripped):
             kept.append(stripped)
+        elif len(lines) > 1:
+            kept_lines = [ln for ln in lines if ln.strip() and _segment_ok(ln)]
+            if kept_lines:
+                kept.append("\n".join(kept_lines))
 
     return "\n\n".join(kept) if kept else (text or "").strip()
 
 
 async def rebuild_digest(session: AsyncSession, material: Material) -> Material:
+    from app.services.quotas import llm_user_scope
+
     system = (
-        "You create ultra-short digests for lazy readers. "
-        "Respond in the language of the material (usually Russian). "
-        "Return plain text only: 3-6 short bullet lines, max ~800 characters. No intro. "
-        "CTA/lead magnets (comment keywords, subscribe) are NOT takeaways."
+        "Create an ultra-short plain-text digest (source language, usually Russian): "
+        "3-6 concrete bullets, ≤800 chars, no intro, no CTA/subscribe fluff."
     )
-    user = _material_context(material)
+    user = _material_context(material, mode="digest")
 
     async def _run(client):
         return await client.complete_text(system, user)
 
-    text = await with_llm_fallback(session, _run)
+    with llm_user_scope(getattr(material, "user_id", None)):
+        text = await with_llm_fallback(session, _run)
     if "digest" not in set(material.locked_fields or []):
+        from app.services.processing import is_cta_sentence
         from app.services.resources import ground_digest_lines
 
+        cleaned_lines = [ln for ln in (text or "").strip().splitlines() if not is_cta_sentence(ln)]
         material.digest = ground_digest_lines(
-            (text or "").strip(), tools=list(material.tools or []), raw_text=material.raw_text
+            "\n".join(cleaned_lines), tools=list(material.tools or []), raw_text=material.raw_text
         )
     await session.commit()
     await session.refresh(material)
@@ -194,20 +252,20 @@ async def rebuild_digest(session: AsyncSession, material: Material) -> Material:
 
 
 async def build_explanation(session: AsyncSession, material: Material) -> Material:
+    from app.services.quotas import llm_user_scope
+
     system = (
-        "You are a clear teacher. Write a detailed but structured explanation "
-        "for someone who skipped the source. Use Russian if the source is Russian. "
-        "Respond in Markdown: ## headings, lists, **bold**, and fenced code blocks "
-        "with language tags whenever commands appear. "
+        "Clear teacher (Russian if source is Russian). Markdown only (## headings, lists, **bold**, fenced code). "
         "Sections: ## Суть, ## Шаги, ## Зачем, ## Как применить, ## Ограничения, ## Источники. "
-        "Sources may only cite URLs from the Links list. No JSON wrapper."
+        "Cite ONLY URLs from Links and tools/steps present above; no JSON wrapper."
     )
     user = _material_context(material, for_teacher=True)
 
     async def _run(client):
         return await client.complete_text(system, user)
 
-    text = await with_llm_fallback(session, _run)
+    with llm_user_scope(getattr(material, "user_id", None)):
+        text = await with_llm_fallback(session, _run)
     material.detailed_explanation = _ground_explanation((text or "").strip(), material)
     await session.commit()
     await session.refresh(material)
@@ -215,19 +273,20 @@ async def build_explanation(session: AsyncSession, material: Material) -> Materi
 
 
 async def build_evaluation(session: AsyncSession, material: Material) -> Material:
+    from app.services.quotas import llm_user_scope
+
     system = (
-        "Give an objective evaluation of this knowledge item. "
-        "Return ONLY valid JSON (no markdown): "
+        "Objective evaluation (Russian if source is Russian). Return ONLY valid JSON (no markdown): "
         '{"pros":["..."],"cons":["..."],"risks":["..."],"best_for":"...","verdict":"...","score_agreement":1-10}'
-        " Language: Russian if source is Russian."
     )
-    user = _material_context(material)
+    user = _material_context(material, mode="evaluate")
 
     async def _run(client):
         raw = await client.complete_text(system, user)
         return _extract_json(raw)
 
-    data = await with_llm_fallback(session, _run)
+    with llm_user_scope(getattr(material, "user_id", None)):
+        data = await with_llm_fallback(session, _run)
     material.objective_evaluation = data
     await session.commit()
     await session.refresh(material)

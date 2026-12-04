@@ -60,32 +60,46 @@ async def get_session() -> AsyncGenerator[AsyncSession, None]:
         yield session
 
 
+DEFAULT_CATEGORIES = [
+    "AI",
+    "\u041c\u0430\u0440\u043a\u0435\u0442\u0438\u043d\u0433",  # Маркетинг
+    "\u041f\u0440\u043e\u0434\u0430\u0436\u0438",  # Продажи
+    "\u041f\u0440\u043e\u0433\u0440\u0430\u043c\u043c\u0438\u0440\u043e\u0432\u0430\u043d\u0438\u0435",  # Программирование
+    "\u0414\u0438\u0437\u0430\u0439\u043d",  # Дизайн
+    "\u0411\u0438\u0437\u043d\u0435\u0441",  # Бизнес
+    "\u0424\u0440\u0438\u043b\u0430\u043d\u0441",  # Фриланс
+]
+
+
 async def init_lite_db() -> None:
     """Create tables + seed categories for SQLite lite mode."""
-    from sqlalchemy import select
+    from sqlalchemy import select, text
 
+    from app.config import get_settings
     from app.logging_setup import get_logger
     from app.models import Category
-    from app.services.schema_migrate import ensure_schema
+    from app.services.schema_migrate import ensure_schema, migrate_users_table_sqlite
     from app.services.taxonomy import merge_duplicate_taxonomy
 
     log = get_logger(__name__)
+    cfg = get_settings()
+
+    if cfg.is_sqlite:
+        async with engine.connect() as conn:
+            auto_conn = await conn.execution_options(isolation_level="AUTOCOMMIT")
+            await auto_conn.execute(text("PRAGMA foreign_keys=OFF"))
+            try:
+                await migrate_users_table_sqlite(auto_conn)
+            finally:
+                await auto_conn.execute(text("PRAGMA foreign_keys=ON"))
 
     async with engine.begin() as conn:
-        await ensure_schema(conn)
+        await ensure_schema(conn, owner_email=getattr(cfg, "owner_email", "") or "")
 
     async with SessionLocal() as session:
         existing = (await session.execute(select(Category).limit(1))).scalars().first()
         if not existing:
-            for name in [
-                "AI",
-                "\u041c\u0430\u0440\u043a\u0435\u0442\u0438\u043d\u0433",  # Маркетинг
-                "\u041f\u0440\u043e\u0434\u0430\u0436\u0438",  # Продажи
-                "\u041f\u0440\u043e\u0433\u0440\u0430\u043c\u043c\u0438\u0440\u043e\u0432\u0430\u043d\u0438\u0435",  # Программирование
-                "\u0414\u0438\u0437\u0430\u0439\u043d",  # Дизайн
-                "\u0411\u0438\u0437\u043d\u0435\u0441",  # Бизнес
-                "\u0424\u0440\u0438\u043b\u0430\u043d\u0441",  # Фриланс
-            ]:
+            for name in DEFAULT_CATEGORIES:
                 session.add(Category(name=name))
             await session.commit()
 

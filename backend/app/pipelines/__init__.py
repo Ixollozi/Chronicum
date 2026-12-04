@@ -12,9 +12,11 @@ from app.pipelines.image import extract_image_text
 from app.pipelines.pdf import download_pdf_url, extract_pdf_document, extract_pdf_text
 from app.pipelines.youtube import download_media_bundle, fetch_youtube_captions
 from app.services.media import (
+    NoAudioStreamError,
     extract_audio,
     extract_audio_segment,
     extract_keyframes,
+    has_audio_stream,
     probe_duration_seconds,
 )
 from app.services.resources import (
@@ -110,16 +112,76 @@ async def ocr_frames(paths: list[str]) -> str:
 
 _VIDEO_FILE_SUFFIXES = {".mp4", ".webm", ".mkv", ".mov", ".m4v", ".avi"}
 
+_NO_AUDIO_ERR_TOKENS = (
+    "no_audio_stream",
+    "no audio track",
+    "does not contain any stream",
+    "matches no streams",
+    "no audio stream",
+    "audio stream not found",
+)
 
-async def _extract_audio_safe(video_path: str) -> str:
+
+def _is_no_audio_stream_error(exc: BaseException) -> bool:
+    if isinstance(exc, NoAudioStreamError):
+        return True
+    msg = str(exc).lower()
+    return any(tok in msg for tok in _NO_AUDIO_ERR_TOKENS)
+
+
+async def _extract_audio_safe(video_path: str) -> str | None:
+    """Extract MP3 audio for Whisper; return None when container has no audio stream."""
     p = Path(video_path)
     if p.suffix.lower() == ".mp3":
         return video_path
     audio_path = str(p.with_suffix(".mp3"))
     try:
         return await extract_audio(video_path, audio_path)
-    except Exception:
+    except NoAudioStreamError:
+        log.info("video_no_audio_stream", path=video_path)
+        return None
+    except Exception as exc:
+        if _is_no_audio_stream_error(exc):
+            log.info("video_no_audio_stream", path=video_path)
+            return None
+        if await has_audio_stream(video_path) is False:
+            log.info("video_no_audio_stream_probed", path=video_path)
+            return None
         return video_path
+
+
+async def _describe_keyframes_for_silent_video(
+    frame_paths: list[str],
+    *,
+    settings: Settings,
+    session=None,
+    max_frames: int = 5,
+) -> str:
+    """Run vision description on representative keyframes for videos without audio."""
+    from app.ai.vision import describe_image
+
+    valid = [fp for fp in frame_paths if fp and Path(fp).exists()]
+    if not valid:
+        return ""
+    if len(valid) > max_frames:
+        step = (len(valid) - 1) / float(max(1, max_frames - 1))
+        picked = [valid[min(len(valid) - 1, int(round(i * step)))] for i in range(max_frames)]
+    else:
+        picked = valid
+
+    notes: list[str] = []
+    for idx, fp in enumerate(picked, 1):
+        try:
+            desc = await asyncio.wait_for(
+                describe_image(fp, settings, session=session),
+                timeout=30.0,
+            )
+        except Exception as exc:
+            log.warning("silent_video_vision_frame_failed", path=fp, error=str(exc)[:180])
+            desc = ""
+        if desc:
+            notes.append(f"[Кадр {idx}] {desc.strip()}")
+    return "\n".join(notes)
 
 
 async def _extract_video_pipeline(
@@ -167,6 +229,7 @@ async def _extract_video_pipeline(
         chunks: list[str] = []
         audio_sec = 0.0
         speech_weak_any = False
+        no_audio_any = False
 
         for vi, vp in enumerate(video_paths, 1):
             if remaining <= 0.5:
@@ -179,16 +242,41 @@ async def _extract_video_pipeline(
             else:
                 try:
                     audio_for_asr = await extract_audio_segment(vp, 0, seg_dur, seg_path)
+                except NoAudioStreamError:
+                    audio_for_asr = None
                 except Exception as e:
-                    log.warning("preview_segment_extract_failed", path=vp, error=str(e)[:200])
-                    audio_for_asr = await _extract_audio_safe(vp)
+                    if _is_no_audio_stream_error(e):
+                        audio_for_asr = None
+                    else:
+                        log.warning("preview_segment_extract_failed", path=vp, error=str(e)[:200])
+                        audio_for_asr = await _extract_audio_safe(vp)
 
-            tr, piece, weak = await _transcribe_social_audio(
-                client,
-                audio_for_asr,
-                caption_hint=hint,
-                session=session,
-            )
+            if audio_for_asr is None:
+                no_audio_any = True
+                log.info("video_no_audio_stream_visual_fallback", path=vp, stage="preview")
+                remaining -= seg_dur
+                continue
+
+            try:
+                tr, piece, weak = await _transcribe_social_audio(
+                    client,
+                    audio_for_asr,
+                    caption_hint=hint,
+                    session=session,
+                )
+            except Exception as asr_err:
+                if _is_no_audio_stream_error(asr_err):
+                    no_audio_any = True
+                    log.info(
+                        "video_no_audio_stream_visual_fallback",
+                        path=vp,
+                        stage="preview",
+                        error=str(asr_err)[:180],
+                    )
+                    remaining -= seg_dur
+                    continue
+                raise
+
             speech_weak_any = speech_weak_any or weak
             if piece:
                 if len(video_paths) > 1:
@@ -215,19 +303,45 @@ async def _extract_video_pipeline(
         ocr = await ocr_frames(frames)
         if ocr:
             text = f"{text}\n\n[On-screen text OCR preview]\n{ocr}" if text else f"[On-screen text OCR preview]\n{ocr}"
+        if no_audio_any:
+            visual_notes = await _describe_keyframes_for_silent_video(
+                frames, settings=settings, session=session, max_frames=4
+            )
+            if visual_notes:
+                block = f"[Visual analysis]\n{visual_notes}"
+                text = f"{text}\n\n{block}".strip() if text else block
+            if not text.strip():
+                text = hint or title or "Видео без аудиодорожки"
         return text, title, total_duration, audio_sec, primary_video
 
     chunks = []
     audio_sec = 0.0
     speech_weak_any = False
+    no_audio_any = False
     for vi, vp in enumerate(video_paths, 1):
         audio_for_asr = await _extract_audio_safe(vp)
-        tr, piece, weak = await _transcribe_social_audio(
-            client,
-            audio_for_asr,
-            caption_hint=hint,
-            session=session,
-        )
+        if audio_for_asr is None:
+            no_audio_any = True
+            log.info("video_no_audio_stream_visual_fallback", path=vp, stage="full")
+            continue
+        try:
+            tr, piece, weak = await _transcribe_social_audio(
+                client,
+                audio_for_asr,
+                caption_hint=hint,
+                session=session,
+            )
+        except Exception as asr_err:
+            if _is_no_audio_stream_error(asr_err):
+                no_audio_any = True
+                log.info(
+                    "video_no_audio_stream_visual_fallback",
+                    path=vp,
+                    stage="full",
+                    error=str(asr_err)[:180],
+                )
+                continue
+            raise
         speech_weak_any = speech_weak_any or weak
         if piece:
             if len(video_paths) > 1:
@@ -243,6 +357,8 @@ async def _extract_video_pipeline(
         text = f"{text}\n\n{extra_block}".strip() if text else extra_block
 
     out_atlas = atlas_dir or str(Path(primary_video).with_name(Path(primary_video).stem + "_atlas"))
+    atlas_frames = []
+    fallback_frames: list[str] = []
     try:
         atlas_frames = await build_screen_atlas(
             primary_video,
@@ -254,20 +370,52 @@ async def _extract_video_pipeline(
         ocr_block = format_timed_ocr_block(atlas_frames)
         if ocr_block:
             text = f"{text}\n\n{ocr_block}".strip() if text else ocr_block
-        elif source_type == "video":
+        elif source_type == "video" or no_audio_any:
             frames_dir = str(Path(primary_video).with_name(Path(primary_video).stem + "_frames"))
-            frames = await extract_keyframes(primary_video, frames_dir)
-            ocr = await ocr_frames(frames)
+            step_s = max(3, int((total_duration or 30.0) / 6)) if no_audio_any else 15
+            fallback_frames = await extract_keyframes(
+                primary_video,
+                frames_dir,
+                every_seconds=step_s,
+                max_frames=12 if no_audio_any else 40,
+            )
+            ocr = await ocr_frames(fallback_frames)
             if ocr:
                 text = f"{text}\n\n[On-screen text OCR]\n{ocr}".strip() if text else f"[On-screen text OCR]\n{ocr}"
     except Exception as e:
         log.warning("screen_atlas_failed", error=str(e)[:300])
-        if source_type == "video":
+        if source_type == "video" or no_audio_any:
             frames_dir = str(Path(primary_video).with_name(Path(primary_video).stem + "_frames"))
-            frames = await extract_keyframes(primary_video, frames_dir)
-            ocr = await ocr_frames(frames)
+            step_s = max(3, int((total_duration or 30.0) / 6)) if no_audio_any else 15
+            fallback_frames = await extract_keyframes(
+                primary_video,
+                frames_dir,
+                every_seconds=step_s,
+                max_frames=12 if no_audio_any else 40,
+            )
+            ocr = await ocr_frames(fallback_frames)
             if ocr:
                 text = f"{text}\n\n[On-screen text OCR]\n{ocr}".strip() if text else f"[On-screen text OCR]\n{ocr}"
+
+    if no_audio_any:
+        candidate_frames = [
+            fr.path for fr in atlas_frames if getattr(fr, "path", None) and Path(fr.path).exists()
+        ] or fallback_frames
+        if not candidate_frames:
+            frames_dir = str(Path(primary_video).with_name(Path(primary_video).stem + "_frames"))
+            step_s = max(3, int((total_duration or 30.0) / 5))
+            candidate_frames = await extract_keyframes(
+                primary_video, frames_dir, every_seconds=step_s, max_frames=6
+            )
+        visual_notes = await _describe_keyframes_for_silent_video(
+            candidate_frames, settings=settings, session=session, max_frames=5
+        )
+        if visual_notes:
+            block = f"[Visual analysis]\n{visual_notes}"
+            text = f"{text}\n\n{block}".strip() if text else block
+        if not text.strip():
+            text = hint or title or "Видео без аудиодорожки"
+
     return text, title, total_duration, audio_sec, primary_video
 
 
@@ -326,7 +474,7 @@ async def extract_text_for_material(
     if source_type == "image":
         assert file_path
         await _progress("fetch")
-        text = await extract_image_text(file_path)
+        text = await extract_image_text(file_path, session=session)
         await _progress("asr")
         return text, Path(file_path).name, None, 0.0, file_path
 
@@ -441,9 +589,25 @@ async def extract_text_for_material(
             extras: list[str] = []
             if bundle.caption.strip():
                 extras.append(bundle.caption.strip())
+            slide_texts: list[tuple[int, str]] = []
             for i, img in enumerate(bundle.image_paths, 1):
-                slide = await extract_image_text(img)
-                extras.append(f"[Слайд {i}]\n{slide}")
+                try:
+                    slide = await asyncio.wait_for(
+                        extract_image_text(img, session=session),
+                        timeout=45.0,
+                    )
+                except Exception as slide_err:
+                    log.warning("carousel_slide_extract_failed", slide=i, error=str(slide_err)[:180])
+                    slide = ""
+                if slide and not slide.startswith("[Image with no detectable text"):
+                    slide_texts.append((i, slide))
+            if slide_texts:
+                for i, slide in slide_texts:
+                    extras.append(f"[Слайд {i}]\n{slide}")
+            elif bundle.image_paths and not extras:
+                extras.append(
+                    f"[Фото-пост: {len(bundle.image_paths)} слайдов; текст на изображениях не распознан]"
+                )
             extra_block = "\n\n".join(extras)
 
             if not bundle.has_video:

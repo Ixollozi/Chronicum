@@ -556,36 +556,34 @@ async def refresh_client_summary(session: AsyncSession, client_id: str) -> Clien
         for m in chunk:
             who = m.speaker_name or m.speaker or "unknown"
             when = (m.event_at or m.created_at).isoformat() if (m.event_at or m.created_at) else ""
-            lines.append(f"[msg:{m.id[:8]}] [{when}] ({who}/{m.speaker}) {m.body[:2000]}")
+            body_clean = " ".join((m.body or "").split())[:2000]
+            lines.append(f"[msg:{m.id[:8]}] [{when}] ({who}/{m.speaker}) {body_clean}")
         transcript = "\n".join(lines)
         system = (
-            "You maintain a living client-memory summary for a personal CRM-lite (not a sales funnel). "
-            "Respond in the language of the messages (usually Russian). "
-            "Always refer to the client by display name AND id in the first line. "
-            "Do NOT invent facts. Owner canon facts below are highest priority and must be preserved verbatim in substance. "
-            "Attribute statements only when speaker is known (client/me with a name); "
-            "unknown-speaker material goes to Open questions, never to Agreements. "
-            "Cite message ids like [msg:xxxxxxxx] after key facts. Structure:\n"
+            "Maintain a concise living client-memory summary (source language, usually Russian; plain text, compact bullets). "
+            "No invented facts. Preserve owner canon facts in substance. "
+            "Attribute statements only when speaker is known; put unknown-speaker items in Открытые вопросы, never Договорённости. "
+            "Cite [msg:xxxxxxxx] after key facts. Format:\n"
             f"Клиент: {client.display_name} (id={client.id})\n"
-            "Контекст: …\n"
-            "Хочет: …\n"
-            "Договорённости: …\n"
-            "Возражения / риски: …\n"
-            "Следующий шаг: …\n"
-            "Открытые вопросы: …\n"
-            "Plain text, compact bullets OK."
+            "Контекст: …\nХочет: …\nДоговорённости: …\nВозражения / риски: …\nСледующий шаг: …\nОткрытые вопросы: …"
         )
-        user = (
-            f"Context line: {client.context_line or '—'}\n"
-            f"Owner canon facts (do not rewrite away):\n{client.canon_facts or '(none)'}\n\n"
-            f"Previous summary:\n{summary_text or '(none)'}\n\n"
-            f"Messages:\n{transcript or '(no messages yet)'}"
-        )
+        user_parts: list[str] = []
+        if client.context_line:
+            user_parts.append(f"Context: {client.context_line}")
+        if client.canon_facts:
+            user_parts.append(f"Canon facts:\n{client.canon_facts}")
+        if summary_text:
+            user_parts.append(f"Prev summary:\n{summary_text}")
+        user_parts.append(f"Messages:\n{transcript or '(none)'}")
+        user = "\n\n".join(user_parts)
 
         async def _run(llm, _s=system, _u=user):
             return await llm.complete_text(_s, _u)
 
-        result = await with_llm_fallback(session, _run)
+        from app.services.quotas import llm_user_scope
+
+        with llm_user_scope(getattr(client, "user_id", None)):
+            result = await with_llm_fallback(session, _run)
         summary_text = (result or "").strip()
 
     covered_id = last[-1].id if last else client.summary_up_to_message_id
@@ -635,14 +633,15 @@ async def client_context_pack(
     try:
         from app.models import Material, MaterialClientLink
 
-        rows = (
-            await session.execute(
-                select(Material)
-                .join(MaterialClientLink, MaterialClientLink.material_id == Material.id)
-                .where(MaterialClientLink.client_id == client.id)
-                .limit(10)
-            )
-        ).scalars().all()
+        q = (
+            select(Material)
+            .join(MaterialClientLink, MaterialClientLink.material_id == Material.id)
+            .where(MaterialClientLink.client_id == client.id)
+            .limit(10)
+        )
+        if scope_user:
+            q = q.where(Material.user_id == user_id)
+        rows = (await session.execute(q)).scalars().all()
         linked = [
             {"id": m.id, "title": m.title, "summary": (m.summary or "")[:400], "usefulness_score": m.usefulness_score}
             for m in rows

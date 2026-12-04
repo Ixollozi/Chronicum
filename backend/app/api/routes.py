@@ -54,7 +54,7 @@ from app.api.schemas import (
     TtsRequest,
     UrlCreate,
 )
-from app.db import get_session
+from app.db import DEFAULT_CATEGORIES, get_session
 from app.models import (
     Category,
     Material,
@@ -66,11 +66,19 @@ from app.models import (
     TagStatus,
 )
 from app.search import answer_question
-from app.services.composer import run_composer
+from app.services.composer import enqueue_intake_units, run_composer
 from app.services.graph import build_graph, invalidate_graph_cache
+from app.services.intake_splitter import split_intake_items
 from app.services.ownership import ensure_client_access, ensure_material_access, owner_filter
 from app.services.processing import create_material, needs_enqueue
-from app.services.queue import enqueue_material
+from app.services.queue import enqueue_batch_materials, enqueue_material
+from app.services.quotas import (
+    QuotaExceededError,
+    check_material_quota,
+    is_privileged,
+    llm_user_scope,
+    max_upload_bytes_for_auth,
+)
 from app.services.sources import UnsupportedSourceError, classify_url
 from app.services.storage import file_sha256, save_bytes, text_sha256, url_sha256
 
@@ -161,6 +169,19 @@ def to_detail(m: Material) -> MaterialDetail:
 
 async def _enqueue(material_id: str, force_full: bool = False) -> None:
     await enqueue_material(material_id, force_full)
+
+
+_DEFAULT_ENQUEUE = _enqueue
+
+
+async def _enqueue_batch(
+    items: list[tuple[str, str | None]], force_full: bool = False
+) -> None:
+    if _enqueue is _DEFAULT_ENQUEUE:
+        await enqueue_batch_materials(items, force_full=force_full)
+        return
+    for mid, _ in items:
+        await _enqueue(mid, force_full=force_full)
 
 
 @router.get("/materials/busy", response_model=MaterialsBusyResponse)
@@ -381,7 +402,14 @@ async def patch_material(
         if lock_name not in locked:
             locked.append(lock_name)
         session.add(
-            Correction(scope="material", material_id=m.id, field=lock_name, value=value, note=body.note)
+            Correction(
+                scope="material",
+                material_id=m.id,
+                user_id=scope_user_id(auth),
+                field=lock_name,
+                value=value,
+                note=body.note,
+            )
         )
     m.locked_fields = locked
     await session.commit()
@@ -391,13 +419,21 @@ async def patch_material(
 
 @router.post("/corrections/global")
 async def create_global_correction(
-    body: CorrectionCreate, session: AsyncSession = Depends(get_session)
+    body: CorrectionCreate,
+    session: AsyncSession = Depends(get_session),
+    auth: AuthContext = Depends(require_auth),
 ):
     from app.models import Correction
 
     if body.field not in {"alias", "repo", "banned_tool"}:
         raise HTTPException(400, "field must be alias|repo|banned_tool")
-    row = Correction(scope="global", field=body.field, value=body.value, note=body.note)
+    row = Correction(
+        scope="global",
+        user_id=scope_user_id(auth),
+        field=body.field,
+        value=body.value,
+        note=body.note,
+    )
     session.add(row)
     await session.commit()
     return {"ok": True, "id": row.id}
@@ -438,6 +474,9 @@ async def reprocess_material_part(
             m.tools or [], m.links or [], harvest, raw_text=m.raw_text
         )
         m.tools = tools
+        from app.pipelines.web_reader import filter_service_links
+
+        links = filter_service_links(links)
         links = await verify_links(links)
         links = [li for li in links if li.get("verified") != "no"]
         # Same live repo resolution as full apply (no local lists)
@@ -517,15 +556,53 @@ async def create_note(
     session: AsyncSession = Depends(get_session),
     auth: AuthContext = Depends(require_auth),
 ):
+    raw_text = body.text.strip()
+    units = split_intake_items(raw_text, mode="knowledge")
+    await check_material_quota(session, auth, add_materials=max(1, len(units)), consume=False)
+    if len(units) > 1 or (len(units) == 1 and units[0].kind == "url"):
+        try:
+            res = await enqueue_intake_units(
+                session,
+                units,
+                user_id=scope_user_id(auth),
+                enqueue_fn=_enqueue,
+                enqueue_batch_fn=_enqueue_batch,
+            )
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        resp_items = [
+            ComposerBatchItem(
+                id=it["id"],
+                status=it["status"],
+                already_exists=it.get("already_exists", False),
+            )
+            for it in (res.items or [])
+        ]
+        created_count = sum(1 for it in resp_items if not it.already_exists)
+        if created_count > 0:
+            await check_material_quota(session, auth, add_materials=created_count, consume=True)
+            await session.commit()
+        first = resp_items[0]
+        return EnqueueResponse(
+            id=first.id,
+            status=first.status,
+            message=res.message,
+            already_exists=res.already_exists,
+            items=resp_items,
+        )
+
     out = await create_material(
         session,
         source_type="note",
-        note_text=body.text.strip(),
-        content_hash=text_sha256(body.text.strip()),
-        title=body.text.strip()[:80],
+        note_text=raw_text,
+        content_hash=text_sha256(raw_text),
+        title=raw_text[:80],
         user_id=scope_user_id(auth),
     )
     m = out.material
+    if not out.already_exists:
+        await check_material_quota(session, auth, add_materials=1, consume=True)
+        await session.commit()
     will = needs_enqueue(m, out.already_exists)
     if will:
         if out.already_exists and m.processing_status == ProcessingStatus.FAILED.value:
@@ -544,6 +621,7 @@ async def create_note(
         status=m.processing_status,
         message=msg,
         already_exists=out.already_exists,
+        items=[ComposerBatchItem(id=m.id, status=m.processing_status, already_exists=out.already_exists)],
     )
 
 
@@ -553,7 +631,42 @@ async def create_url(
     session: AsyncSession = Depends(get_session),
     auth: AuthContext = Depends(require_auth),
 ):
-    url = body.url.strip()
+    raw_url = body.url.strip()
+    units = split_intake_items(raw_url, mode="knowledge")
+    await check_material_quota(session, auth, add_materials=max(1, len(units)), consume=False)
+    if len(units) > 1:
+        try:
+            res = await enqueue_intake_units(
+                session,
+                units,
+                user_id=scope_user_id(auth),
+                enqueue_fn=_enqueue,
+                enqueue_batch_fn=_enqueue_batch,
+            )
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        resp_items = [
+            ComposerBatchItem(
+                id=it["id"],
+                status=it["status"],
+                already_exists=it.get("already_exists", False),
+            )
+            for it in (res.items or [])
+        ]
+        created_count = sum(1 for it in resp_items if not it.already_exists)
+        if created_count > 0:
+            await check_material_quota(session, auth, add_materials=created_count, consume=True)
+            await session.commit()
+        first = resp_items[0]
+        return EnqueueResponse(
+            id=first.id,
+            status=first.status,
+            message=res.message,
+            already_exists=res.already_exists,
+            items=resp_items,
+        )
+
+    url = units[0].text if (len(units) == 1 and units[0].kind == "url") else raw_url
     try:
         source_type = classify_url(url)
     except UnsupportedSourceError as e:
@@ -566,6 +679,9 @@ async def create_url(
         user_id=scope_user_id(auth),
     )
     m = out.material
+    if not out.already_exists:
+        await check_material_quota(session, auth, add_materials=1, consume=True)
+        await session.commit()
     will = needs_enqueue(m, out.already_exists)
     if will:
         if out.already_exists and m.processing_status == ProcessingStatus.FAILED.value:
@@ -584,6 +700,7 @@ async def create_url(
         status=m.processing_status,
         message=msg,
         already_exists=out.already_exists,
+        items=[ComposerBatchItem(id=m.id, status=m.processing_status, already_exists=out.already_exists)],
     )
 
 
@@ -632,6 +749,7 @@ async def upload_file(
 
     from app.config import get_settings
     from app.services.storage import ensure_storage
+    from app.services.upload_sniff import SNIFF_BYTES, content_matches_kind
 
     name = (file.filename or "upload").lower()
     suffix = Path(name).suffix.lower() if Path(name).suffix else ""
@@ -657,8 +775,23 @@ async def upload_file(
             "Можно: PDF, изображение, видео, аудио (mp3/wav/m4a/ogg/flac/aac/opus…).",
         )
 
+    head = await file.read(SNIFF_BYTES)
+    if not head:
+        raise HTTPException(400, "Пустой файл.")
+    if not content_matches_kind(source_type, head):
+        raise HTTPException(
+            400,
+            f"Содержимое файла {Path(name).name[:120]} не похоже на {source_type}: "
+            "расширение или тип не совпадают с самим файлом.",
+        )
+    await file.seek(0)
+    if suffix not in _IMAGE_SUFFIXES | _AUDIO_SUFFIXES | _VIDEO_SUFFIXES | {".pdf", ".txt", ".md"}:
+        suffix = ""
+
     settings = get_settings()
-    max_bytes = max(1, int(getattr(settings, "max_upload_mb", 200) or 200)) * 1024 * 1024
+    max_bytes = max_upload_bytes_for_auth(auth, settings)
+    max_mb_display = max(1, max_bytes // (1024 * 1024))
+    await check_material_quota(session, auth, add_materials=1, upload_bytes=0, consume=False)
     root = await asyncio.to_thread(ensure_storage)
     dest = root / f"{uuid4().hex}{suffix}"
     hasher = hashlib.sha256()
@@ -677,7 +810,7 @@ async def upload_file(
             if total_written > max_bytes:
                 raise HTTPException(
                     413,
-                    f"Файл превышает максимальный размер ({settings.max_upload_mb} МБ).",
+                    f"Файл превышает максимальный размер ({max_mb_display} МБ).",
                 )
             hasher.update(chunk)
             await asyncio.to_thread(_write_chunk, fp, chunk)
@@ -690,6 +823,9 @@ async def upload_file(
 
     url = (source_url or "").strip() or None
     try:
+        await check_material_quota(
+            session, auth, add_materials=1, upload_bytes=total_written, consume=False
+        )
         out = await create_material(
             session,
             source_type=source_type,
@@ -704,6 +840,11 @@ async def upload_file(
         raise
 
     m = out.material
+    if not out.already_exists:
+        await check_material_quota(
+            session, auth, add_materials=1, upload_bytes=total_written, consume=True
+        )
+        await session.commit()
     will = needs_enqueue(m, out.already_exists)
     if will:
         if out.already_exists and m.processing_status == ProcessingStatus.FAILED.value:
@@ -759,9 +900,11 @@ async def search(
 async def create_search_feedback(
     body: SearchFeedbackCreate,
     session: AsyncSession = Depends(get_session),
+    auth: AuthContext = Depends(require_auth),
 ):
     flag = bool(body.helpful)
     fb = SearchFeedback(
+        user_id=scope_user_id(auth),
         query=body.query.strip()[:500],
         answer=(body.answer or "").strip() or None,
         source_ids=[s.strip() for s in body.source_ids if s and s.strip()][:30],
@@ -787,13 +930,14 @@ async def create_search_feedback(
 @router.get("/search/feedback", response_model=list[SearchFeedbackOut])
 async def list_search_feedback(
     session: AsyncSession = Depends(get_session),
+    auth: AuthContext = Depends(require_auth),
     limit: int = Query(default=50, ge=1, le=200),
 ):
-    rows = (
-        await session.execute(
-            select(SearchFeedback).order_by(SearchFeedback.created_at.desc(), SearchFeedback.id.desc()).limit(limit)
-        )
-    ).scalars().all()
+    own = owner_filter(SearchFeedback.user_id, auth)
+    q = select(SearchFeedback).order_by(SearchFeedback.created_at.desc(), SearchFeedback.id.desc()).limit(limit)
+    if own is not None:
+        q = q.where(own)
+    rows = (await session.execute(q)).scalars().all()
     return [
         SearchFeedbackOut(
             id=r.id,
@@ -815,12 +959,45 @@ async def composer(
     session: AsyncSession = Depends(get_session),
     auth: AuthContext = Depends(require_auth),
 ):
-    try:
-        result = await run_composer(
-            session, body.text, mode=body.mode, user_id=scope_user_id(auth)
+    from app.services.composer import classify_intent, normalize_mode, strip_mode_prefix
+
+    uid = scope_user_id(auth)
+    norm_mode = normalize_mode(body.mode)
+    stripped_body, slash_mode = strip_mode_prefix(body.text)
+    effective_mode = slash_mode if (norm_mode == "auto" and slash_mode) else norm_mode
+    will_create = effective_mode in {"task", "rule", "knowledge"}
+    if effective_mode == "auto":
+        preview_units = split_intake_items(stripped_body or body.text, mode="auto")
+        if len(preview_units) > 1 or (len(preview_units) == 1 and preview_units[0].kind == "url"):
+            will_create = True
+        elif classify_intent(stripped_body or body.text) != "search":
+            will_create = True
+    else:
+        preview_units = split_intake_items(stripped_body or body.text, mode=effective_mode) if will_create else []
+
+    if will_create:
+        await check_material_quota(
+            session, auth, add_materials=max(1, len(preview_units)), consume=False
         )
+
+    try:
+        with llm_user_scope(uid):
+            result = await run_composer(
+                session,
+                body.text,
+                mode=body.mode,
+                user_id=uid,
+                enqueue_fn=_enqueue,
+                enqueue_batch_fn=_enqueue_batch,
+            )
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
+
+    if result.items and result.intent != "search":
+        created_count = sum(1 for it in result.items if not it.get("already_exists"))
+        if created_count > 0:
+            await check_material_quota(session, auth, add_materials=created_count, consume=True)
+            await session.commit()
     sources: list[MaterialListItem] = []
     if result.sources:
         ids = [m.id for m in result.sources]
@@ -886,18 +1063,43 @@ async def reindex_material_embeddings(
     force: bool = Query(default=False),
     limit: int | None = Query(default=None, ge=1, le=5000),
     session: AsyncSession = Depends(get_session),
+    auth: AuthContext = Depends(require_auth),
 ):
     from app.search.embeddings import reindex_embeddings
 
-    res = await reindex_embeddings(session, force=force, limit=limit)
+    uid = scope_user_id(auth)
+    with llm_user_scope(uid):
+        res = await reindex_embeddings(
+            session, force=force, limit=limit, user_id=uid, scope_user=not auth.is_admin
+        )
     if res.get("updated"):
         invalidate_graph_cache()
     return res
 
 
 @router.get("/categories", response_model=list[CategoryOut])
-async def list_categories(session: AsyncSession = Depends(get_session)):
-    rows = (await session.execute(select(Category).order_by(Category.name))).scalars().all()
+async def list_categories(
+    session: AsyncSession = Depends(get_session),
+    auth: AuthContext = Depends(require_auth),
+):
+    if is_privileged(auth):
+        rows = (await session.execute(select(Category).order_by(Category.name))).scalars().all()
+        return [CategoryOut(id=c.id, name=c.name) for c in rows]
+    uid = scope_user_id(auth)
+    used_cat_ids = (
+        await session.execute(
+            select(Material.category_id)
+            .where(Material.user_id == uid, Material.category_id.is_not(None))
+            .distinct()
+        )
+    ).scalars().all()
+    rows = (
+        await session.execute(
+            select(Category)
+            .where((Category.name.in_(DEFAULT_CATEGORIES)) | (Category.id.in_(list(used_cat_ids) or [-1])))
+            .order_by(Category.name)
+        )
+    ).scalars().all()
     return [CategoryOut(id=c.id, name=c.name) for c in rows]
 
 
@@ -920,9 +1122,25 @@ async def create_category(body: CategoryCreate, session: AsyncSession = Depends(
 @router.get("/tags", response_model=list[TagOut])
 async def list_tags(
     session: AsyncSession = Depends(get_session),
+    auth: AuthContext = Depends(require_auth),
     status_filter: str | None = Query(default=None, alias="status"),
 ):
-    stmt = select(Tag).order_by(Tag.name)
+    if is_privileged(auth):
+        stmt = select(Tag).order_by(Tag.name)
+        if status_filter:
+            stmt = stmt.where(Tag.status == status_filter)
+        rows = (await session.execute(stmt)).scalars().all()
+        return [TagOut(id=t.id, name=t.name, status=t.status) for t in rows]
+
+    uid = scope_user_id(auth)
+    stmt = (
+        select(Tag)
+        .join(MaterialTag, MaterialTag.tag_id == Tag.id)
+        .join(Material, Material.id == MaterialTag.material_id)
+        .where(Material.user_id == uid)
+        .distinct()
+        .order_by(Tag.name)
+    )
     if status_filter:
         stmt = stmt.where(Tag.status == status_filter)
     rows = (await session.execute(stmt)).scalars().all()
@@ -930,17 +1148,34 @@ async def list_tags(
 
 
 @router.post("/tags/{tag_id}/approve", response_model=TagOut)
-async def approve_tag(tag_id: int, session: AsyncSession = Depends(get_session)):
+async def approve_tag(
+    tag_id: int,
+    session: AsyncSession = Depends(get_session),
+    auth: AuthContext = Depends(require_auth),
+):
     t = (await session.execute(select(Tag).where(Tag.id == tag_id))).scalars().first()
     if not t:
         raise HTTPException(404, "Not found")
-    t.status = TagStatus.APPROVED.value
-    # Approved tags are no longer "proposed" on cards
-    links = (
-        await session.execute(select(MaterialTag).where(MaterialTag.tag_id == tag_id))
-    ).scalars().all()
-    for link in links:
-        link.proposed = False
+    if is_privileged(auth):
+        t.status = TagStatus.APPROVED.value
+        links = (
+            await session.execute(select(MaterialTag).where(MaterialTag.tag_id == tag_id))
+        ).scalars().all()
+        for link in links:
+            link.proposed = False
+    else:
+        uid = scope_user_id(auth)
+        links = (
+            await session.execute(
+                select(MaterialTag)
+                .join(Material, Material.id == MaterialTag.material_id)
+                .where(MaterialTag.tag_id == tag_id, Material.user_id == uid)
+            )
+        ).scalars().all()
+        if not links:
+            raise HTTPException(404, "Not found")
+        for link in links:
+            link.proposed = False
     await session.commit()
     invalidate_graph_cache()
     await session.refresh(t)
@@ -948,16 +1183,34 @@ async def approve_tag(tag_id: int, session: AsyncSession = Depends(get_session))
 
 
 @router.post("/tags/{tag_id}/reject", response_model=TagOut)
-async def reject_tag(tag_id: int, session: AsyncSession = Depends(get_session)):
+async def reject_tag(
+    tag_id: int,
+    session: AsyncSession = Depends(get_session),
+    auth: AuthContext = Depends(require_auth),
+):
     t = (await session.execute(select(Tag).where(Tag.id == tag_id))).scalars().first()
     if not t:
         raise HTTPException(404, "Not found")
-    t.status = TagStatus.REJECTED.value
-    links = (
-        await session.execute(select(MaterialTag).where(MaterialTag.tag_id == tag_id))
-    ).scalars().all()
-    for link in links:
-        await session.delete(link)
+    if is_privileged(auth):
+        t.status = TagStatus.REJECTED.value
+        links = (
+            await session.execute(select(MaterialTag).where(MaterialTag.tag_id == tag_id))
+        ).scalars().all()
+        for link in links:
+            await session.delete(link)
+    else:
+        uid = scope_user_id(auth)
+        links = (
+            await session.execute(
+                select(MaterialTag)
+                .join(Material, Material.id == MaterialTag.material_id)
+                .where(MaterialTag.tag_id == tag_id, Material.user_id == uid)
+            )
+        ).scalars().all()
+        if not links:
+            raise HTTPException(404, "Not found")
+        for link in links:
+            await session.delete(link)
     await session.commit()
     invalidate_graph_cache()
     await session.refresh(t)
@@ -968,31 +1221,41 @@ async def reject_tag(tag_id: int, session: AsyncSession = Depends(get_session)):
 
 
 @router.get("/settings", response_model=AppSettingsOut)
-async def get_settings_api(session: AsyncSession = Depends(get_session)):
+async def get_settings_api(
+    session: AsyncSession = Depends(get_session),
+    auth: AuthContext = Depends(require_auth),
+):
     from app.services.key_pool import get_app_settings
 
-    data = await get_app_settings(session)
+    data = await get_app_settings(session, user_id=scope_user_id(auth))
     return AppSettingsOut(**data)
 
 
 @router.get("/settings/cookies", response_model=CookiesStatusOut)
-async def get_cookies_status():
+async def get_cookies_status(auth: AuthContext = Depends(require_auth)):
     import asyncio
     from dataclasses import asdict
 
     from app.services.cookies import inspect_cookies_file
 
+    if not is_privileged(auth):
+        raise HTTPException(403, "Доступно только владельцу")
     info = await asyncio.to_thread(inspect_cookies_file)
     return CookiesStatusOut(**asdict(info))
 
 
 @router.post("/settings/cookies", response_model=CookiesStatusOut)
-async def upload_cookies_content(body: CookiesUpdate):
+async def upload_cookies_content(
+    body: CookiesUpdate,
+    auth: AuthContext = Depends(require_auth),
+):
     import asyncio
     from dataclasses import asdict
 
     from app.services.cookies import save_cookies_content
 
+    if not is_privileged(auth):
+        raise HTTPException(403, "Доступно только владельцу")
     try:
         info = await asyncio.to_thread(save_cookies_content, body.content)
     except ValueError as exc:
@@ -1001,23 +1264,30 @@ async def upload_cookies_content(body: CookiesUpdate):
 
 
 @router.delete("/settings/cookies", response_model=CookiesStatusOut)
-async def clear_cookies_content():
+async def clear_cookies_content(auth: AuthContext = Depends(require_auth)):
     import asyncio
     from dataclasses import asdict
 
     from app.services.cookies import delete_cookies_file
 
+    if not is_privileged(auth):
+        raise HTTPException(403, "Доступно только владельцу")
     info = await asyncio.to_thread(delete_cookies_file)
     return CookiesStatusOut(**asdict(info))
 
 
 @router.patch("/settings", response_model=AppSettingsOut)
-async def patch_settings_api(body: AppSettingsUpdate, session: AsyncSession = Depends(get_session)):
+async def patch_settings_api(
+    body: AppSettingsUpdate,
+    session: AsyncSession = Depends(get_session),
+    auth: AuthContext = Depends(require_auth),
+):
     from app.services.key_pool import patch_app_settings
 
     try:
         data = await patch_app_settings(
             session,
+            user_id=scope_user_id(auth),
             default_depth=body.default_depth,
             auto_moments=body.auto_moments,
             video_full=body.video_full,
@@ -1033,30 +1303,54 @@ async def patch_settings_api(body: AppSettingsUpdate, session: AsyncSession = De
 async def list_api_keys(
     provider: str | None = None,
     session: AsyncSession = Depends(get_session),
+    auth: AuthContext = Depends(require_auth),
 ):
     from app.services.key_pool import list_keys
 
-    rows = await list_keys(session, provider)
+    rows = await list_keys(
+        session,
+        provider,
+        user_id=scope_user_id(auth),
+        include_env=is_privileged(auth),
+    )
     return [ApiKeyOut(**r) for r in rows]
 
 
 @router.post("/settings/keys")
-async def create_api_keys(body: ApiKeyCreate, session: AsyncSession = Depends(get_session)):
+async def create_api_keys(
+    body: ApiKeyCreate,
+    session: AsyncSession = Depends(get_session),
+    auth: AuthContext = Depends(require_auth),
+):
     from app.services.key_pool import add_keys
 
     try:
-        n = await add_keys(session, body.provider, body.keys, body.label)
+        n = await add_keys(
+            session, body.provider, body.keys, body.label, user_id=scope_user_id(auth)
+        )
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
     return {"added": n, "message": f"Добавлено ключей: {n}"}
 
 
 @router.patch("/settings/keys/{key_id}", response_model=ApiKeyOut)
-async def patch_api_key(key_id: int, body: ApiKeyPatch, session: AsyncSession = Depends(get_session)):
+async def patch_api_key(
+    key_id: int,
+    body: ApiKeyPatch,
+    session: AsyncSession = Depends(get_session),
+    auth: AuthContext = Depends(require_auth),
+):
     from app.services.key_pool import patch_key
 
     try:
-        row = await patch_key(session, key_id, enabled=body.enabled, label=body.label)
+        row = await patch_key(
+            session,
+            key_id,
+            enabled=body.enabled,
+            label=body.label,
+            user_id=scope_user_id(auth),
+            is_admin=is_privileged(auth),
+        )
     except ValueError as e:
         raise HTTPException(404 if "not found" in str(e).lower() else 400, str(e)) from e
     return ApiKeyOut(
@@ -1072,18 +1366,31 @@ async def patch_api_key(key_id: int, body: ApiKeyPatch, session: AsyncSession = 
 
 
 @router.delete("/settings/keys/{key_id}")
-async def delete_api_key(key_id: int, session: AsyncSession = Depends(get_session)):
+async def delete_api_key(
+    key_id: int,
+    session: AsyncSession = Depends(get_session),
+    auth: AuthContext = Depends(require_auth),
+):
     from app.services.key_pool import delete_key
 
     try:
-        await delete_key(session, key_id)
+        await delete_key(
+            session,
+            key_id,
+            user_id=scope_user_id(auth),
+            is_admin=is_privileged(auth),
+        )
     except ValueError as e:
-        raise HTTPException(400, str(e)) from e
+        raise HTTPException(404 if "not found" in str(e).lower() else 400, str(e)) from e
     return {"ok": True}
 
 
 @router.post("/settings/keys/check", response_model=KeysCheckResponse)
-async def check_api_keys(provider: str = Query(...), session: AsyncSession = Depends(get_session)):
+async def check_api_keys(
+    provider: str = Query(...),
+    session: AsyncSession = Depends(get_session),
+    auth: AuthContext = Depends(require_auth),
+):
     from app.ai import GoogleLLMClient, GroqLLMClient
     from app.config import get_settings as gs
     from app.services.key_pool import acquire_keys, mark_key_result
@@ -1091,7 +1398,14 @@ async def check_api_keys(provider: str = Query(...), session: AsyncSession = Dep
     if provider not in {"groq", "google"}:
         raise HTTPException(400, "provider must be groq|google")
     settings = gs()
-    keys = await acquire_keys(session, provider)
+    priv = is_privileged(auth)
+    keys = await acquire_keys(
+        session,
+        provider,
+        user_id=scope_user_id(auth),
+        include_shared_fallback=priv,
+        check_quota=False,
+    )
     # Don't rotate away — re-list for check without RR? acquire already rotated; OK
     ok = 0
     failed = 0
@@ -1128,6 +1442,8 @@ async def material_digest(
     m = await _load_material(session, material_id, auth)
     try:
         m = await rebuild_digest(session, m)
+    except QuotaExceededError:
+        raise
     except Exception as e:
         raise HTTPException(400, str(e)) from e
     return to_detail(m)
@@ -1144,6 +1460,8 @@ async def material_explain(
     m = await _load_material(session, material_id, auth)
     try:
         m = await build_explanation(session, m)
+    except QuotaExceededError:
+        raise
     except Exception as e:
         raise HTTPException(400, str(e)) from e
     return to_detail(m)
@@ -1160,6 +1478,8 @@ async def material_evaluate(
     m = await _load_material(session, material_id, auth)
     try:
         m = await build_evaluation(session, m)
+    except QuotaExceededError:
+        raise
     except Exception as e:
         raise HTTPException(400, str(e)) from e
     return to_detail(m)
@@ -1176,6 +1496,8 @@ async def material_opinion(
     m = await _load_material(session, material_id, auth)
     try:
         m = await build_opinion(session, m)
+    except QuotaExceededError:
+        raise
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
     except Exception as e:
@@ -1194,6 +1516,8 @@ async def material_moments(
     m = await _load_material(session, material_id, auth)
     try:
         m = await build_key_moments(session, m, video_path=m.file_path)
+    except QuotaExceededError:
+        raise
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
     except Exception as e:

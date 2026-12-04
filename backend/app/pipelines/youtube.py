@@ -9,6 +9,7 @@ import re
 
 from app.config import get_settings
 from app.logging_setup import get_logger
+from app.net_safety import guarded_sync_client_kwargs
 from app.pipelines.media_bundle import MediaBundle
 from app.services.media import extract_audio, probe_duration_seconds
 from app.services.storage import ensure_storage
@@ -263,7 +264,7 @@ def _fetch_youtube_captions_sync(
     description = (info.get("description") or "")[:2000]
     headers = {"User-Agent": opts["http_headers"]["User-Agent"]}
 
-    with httpx.Client(follow_redirects=True, timeout=20.0, headers=headers) as client:
+    with httpx.Client(**guarded_sync_client_kwargs(follow_redirects=True, timeout=20.0, headers=headers)) as client:
         for lang, is_auto, track in candidates:
             try:
                 resp = client.get(track["url"])
@@ -315,10 +316,53 @@ async def fetch_youtube_captions(
     )
 
 
-def _ffmpeg_available() -> bool:
+def _ffmpeg_location() -> str | None:
     import shutil
 
-    return bool(shutil.which("ffmpeg"))
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    try:
+        from app.services.media import ffmpeg_exe
+
+        bundled = ffmpeg_exe()
+        if bundled and Path(bundled).is_file():
+            return bundled
+    except Exception:
+        pass
+    return None
+
+
+def _ffmpeg_available() -> bool:
+    return bool(_ffmpeg_location())
+
+
+_AUDIO_ONLY_EXTS = frozenset({".mp3", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".flac"})
+
+
+def _sync_probe_has_audio(path: str) -> bool | None:
+    """Fast synchronous check whether a downloaded media file contains an audio stream."""
+    import subprocess
+    from app.services.media import ffmpeg_exe, win_no_window_kwargs
+
+    p = Path(path)
+    if not p.exists() or p.stat().st_size == 0:
+        return None
+    try:
+        res = subprocess.run(
+            [ffmpeg_exe(), "-nostdin", "-hide_banner", "-i", path],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+            **win_no_window_kwargs(),
+        )
+    except Exception:
+        return None
+    stderr = res.stderr or ""
+    if "Input #0" not in stderr and "Duration:" not in stderr:
+        return None
+    return bool(re.search(r"Stream #\d+:\d+(?:\[[^\]]+\])?(?:\([^)]+\))?:\s*Audio:", stderr))
 
 
 def _cookie_lock_error(msg: str) -> bool:
@@ -360,7 +404,8 @@ def _ytdlp_opts(
     cookies_from_browser: str = "",
     ignoreerrors: bool = False,
 ) -> dict:
-    fmt = "bv*+ba/b" if _ffmpeg_available() else "b"
+    ff_loc = _ffmpeg_location()
+    fmt = "bv*+ba/b[acodec!=none]/b" if ff_loc else "b[acodec!=none]/b"
     opts: dict = {
         "outtmpl": str(out_dir / "%(id)s_%(autonumber)03d.%(ext)s"),
         "format": fmt,
@@ -379,6 +424,8 @@ def _ytdlp_opts(
             ),
         },
     }
+    if ff_loc:
+        opts["ffmpeg_location"] = ff_loc
     if ignoreerrors:
         opts["ignoreerrors"] = True
     if cookies and Path(cookies).exists():
@@ -552,7 +599,7 @@ def _materialize_entry(entry: dict, out_dir: Path, index: int) -> tuple[str, str
         raise RuntimeError(f"Нет файла для слайда {index}")
     dest = out_dir / f"slide_{index}.jpg"
     headers = {"User-Agent": "Mozilla/5.0", "Referer": "https://www.instagram.com/"}
-    with httpx.Client(follow_redirects=True, timeout=45.0, headers=headers) as client:
+    with httpx.Client(**guarded_sync_client_kwargs(follow_redirects=True, timeout=45.0, headers=headers)) as client:
         r = client.get(url)
         r.raise_for_status()
         dest.write_bytes(r.content)
@@ -616,12 +663,26 @@ async def download_media_bundle(url: str, *, label: str = "media") -> MediaBundl
     is_ig = "instagram.com" in url.lower() or "instagr.am" in url.lower()
     is_tt = "tiktok.com" in url.lower()
     ytdlp_url = url
+    is_tt_photo = False
     if is_tt:
-        from app.pipelines.tiktok import ytdlp_tiktok_url
+        from app.pipelines.tiktok import is_tiktok_photo_url, ytdlp_tiktok_url
 
+        is_tt_photo = is_tiktok_photo_url(url)
         ytdlp_url = ytdlp_tiktok_url(url)
 
     def _download() -> MediaBundle:
+        # TikTok /photo/ posts are image carousels — fetch slides directly instead of
+        # downloading an audio-only .mp3 via yt-dlp /video/ rewrite.
+        if is_tt and is_tt_photo:
+            from app.pipelines.tiktok import download_tiktok_images
+
+            try:
+                photos = download_tiktok_images(url, out_dir, cookies_file=cookies)
+                if photos.image_paths:
+                    return photos
+            except Exception as exc:
+                log.warning("tiktok_photo_direct_failed", url=url[:120], error=str(exc)[:220])
+
         try:
             bundle = _ytdlp_bundle(
                 ytdlp_url,
@@ -632,7 +693,40 @@ async def download_media_bundle(url: str, *, label: str = "media") -> MediaBundl
             if is_ig:
                 bundle = _merge_instagram_carousel(bundle, url, out_dir, cookies)
             if is_tt:
-                bundle = _merge_tiktok_images(bundle, url, out_dir, cookies)
+                # If yt-dlp returned audio-only (.mp3/.m4a) for a slideshow post, fetch slides
+                # and drop audio-only paths from video_paths so frame extraction never hangs.
+                only_audio = bool(bundle.video_paths) and all(
+                    Path(vp).suffix.lower() in _AUDIO_ONLY_EXTS for vp in bundle.video_paths
+                )
+                if only_audio or (not bundle.video_paths and not bundle.image_paths):
+                    log.info("tiktok_audio_only_fetching_photos", url=url[:120])
+                    if only_audio:
+                        bundle.video_paths = []
+                    bundle = _merge_tiktok_images(bundle, url, out_dir, cookies)
+                elif bundle.video_paths and _sync_probe_has_audio(bundle.video_paths[0]) is False:
+                    # yt-dlp sometimes grabs a video-only HEVC stream on TikTok; try TikWM muxed MP4
+                    from app.pipelines.tiktok import download_tiktok_tikwm
+
+                    log.warning("tiktok_video_missing_audio_trying_tikwm", url=url[:120])
+                    try:
+                        alt = download_tiktok_tikwm(url, out_dir, want_video=True)
+                        if alt.image_paths:
+                            alt.caption = alt.caption or bundle.caption
+                            return alt
+                        if alt.video_paths and _sync_probe_has_audio(alt.video_paths[0]) is not False:
+                            if bundle.caption and not alt.caption:
+                                alt.caption = bundle.caption
+                            if bundle.title and (not alt.title or alt.title == "tiktok"):
+                                alt.title = bundle.title
+                            if bundle.duration and not alt.duration:
+                                alt.duration = bundle.duration
+                            return alt
+                    except Exception as exc_tw:
+                        log.warning(
+                            "tiktok_tikwm_audio_upgrade_failed",
+                            url=url[:120],
+                            error=str(exc_tw)[:200],
+                        )
             return bundle
         except Exception as e:
             msg = str(e)
@@ -659,17 +753,25 @@ async def download_media_bundle(url: str, *, label: str = "media") -> MediaBundl
                         "Загрузи cookies.txt в Настройках → Режимы → Cookies. " + hint
                     ) from e2
             if is_tt:
-                try:
-                    from app.pipelines.tiktok import download_tiktok_images
+                from app.pipelines.tiktok import download_tiktok_images, download_tiktok_tikwm
 
-                    return download_tiktok_images(url, out_dir, cookies_file=cookies)
-                except Exception as e2:
-                    raise RuntimeError(
-                        f"Не удалось скачать TikTok: {msg[:200]}. "
-                        "Загрузи cookies.txt в Настройках → Режимы → Cookies "
-                        "(или укажи MEDIA_COOKIES_FILE / MEDIA_COOKIES_FROM_BROWSER=chrome), "
-                        "либо загрузи файл вручную. Карусель /photo/ yt-dlp не качает — берём слайды с страницы."
-                    ) from e2
+                tikwm_err = None
+                try:
+                    return download_tiktok_tikwm(url, out_dir, want_video=not is_tt_photo)
+                except Exception as e_tw:
+                    tikwm_err = e_tw
+                    log.warning("tiktok_tikwm_fallback_failed", error=str(e_tw)[:200])
+                if is_tt_photo:
+                    try:
+                        return download_tiktok_images(url, out_dir, cookies_file=cookies)
+                    except Exception as e2:
+                        tikwm_err = e2
+                raise RuntimeError(
+                    f"Не удалось скачать TikTok: {msg[:180]} (tikwm: {str(tikwm_err)[:160]}). "
+                    "Загрузи cookies.txt в Настройках → Режимы → Cookies "
+                    "(или укажи MEDIA_COOKIES_FILE / MEDIA_COOKIES_FROM_BROWSER=chrome), "
+                    "либо загрузи файл вручную."
+                ) from tikwm_err
             if "login" in msg.lower() or "cookie" in msg.lower():
                 raise RuntimeError(
                     "Не удалось скачать медиа (нужны cookies). "

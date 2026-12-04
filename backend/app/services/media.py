@@ -114,18 +114,188 @@ async def probe_duration_seconds(path: str) -> float:
         return 0.0
 
 
+class NoAudioStreamError(RuntimeError):
+    """Raised when a media container has no audio stream to extract or transcribe."""
+
+
+_FFMPEG_BANNER_LINE_RE = re.compile(
+    r"^(?:"
+    r"ffmpeg version\b|"
+    r"built with\b|"
+    r"configuration:|"
+    r"lib(?:avutil|avcodec|avformat|avdevice|avfilter|swscale|swresample|postproc)\s+\d|"
+    r"Copyright\s+\(c\)|"
+    r"Input #\d+|"
+    r"Output #\d+|"
+    r"Stream mapping:|"
+    r"Press \[q\]|"
+    r"Metadata:|"
+    r"Duration:|"
+    r"Stream #\d+|"
+    r"Side data:|"
+    r"handler_name\s*:|"
+    r"vendor_id\s*:|"
+    r"major_brand\s*:|"
+    r"minor_version\s*:|"
+    r"compatible_brands\s*:|"
+    r"encoder\s*:|"
+    r"creation_time\s*:|"
+    r"comment\s*:|"
+    r"title\s*:|"
+    r"artist\s*:|"
+    r"description\s*:|"
+    r"frame=\s*\d+|"
+    r"size=\s*\d+"
+    r")",
+    re.I,
+)
+
+_NO_AUDIO_STDERR_MARKERS = (
+    "does not contain any stream",
+    "matches no streams",
+    "stream specifier ':a' in",
+    "stream map '0:a",
+    "no audio stream",
+    "audio stream not found",
+)
+
+
+def _is_no_audio_stderr(stderr: str) -> bool:
+    low = (stderr or "").lower()
+    return any(m in low for m in _NO_AUDIO_STDERR_MARKERS)
+
+
+def clean_ffmpeg_error(stderr: str, max_chars: int = 500) -> str:
+    """Strip ffmpeg build/version banners and return the actionable error lines."""
+    raw = (stderr or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not raw:
+        return "unknown ffmpeg error"
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    useful = [ln for ln in lines if not _FFMPEG_BANNER_LINE_RE.match(ln)]
+    if not useful:
+        useful = lines[-4:]
+    # Prefer trailing error lines where ffmpeg prints the root failure
+    tail = useful[-6:]
+    joined = " | ".join(tail)
+    if len(joined) > max_chars:
+        joined = joined[-max_chars:]
+    return joined
+
+
+async def has_audio_stream(path: str) -> bool | None:
+    """Return True if media has an audio stream, False if definitely none, None if unreadable."""
+    p = Path(path)
+    if not p.exists():
+        return None
+    res = await run_cmd(
+        [
+            ffprobe_exe(),
+            "-v",
+            "error",
+            "-select_streams",
+            "a",
+            "-show_entries",
+            "stream=index",
+            "-of",
+            "csv=p=0",
+            path,
+        ],
+        timeout=30,
+    )
+    if res.returncode == 0:
+        return bool((res.stdout or "").strip())
+    ff_res = await run_cmd([ffmpeg_exe(), "-nostdin", "-hide_banner", "-i", path], timeout=30)
+    stderr = ff_res.stderr or ""
+    if "Input #0" not in stderr and "Duration:" not in stderr:
+        return None
+    return bool(re.search(r"Stream #\d+:\d+(?:\[[^\]]+\])?(?:\([^)]+\))?:\s*Audio:", stderr))
+
+
+async def has_video_stream(path: str) -> bool | None:
+    """Return True if media has a non-cover video stream, False if audio-only, None if unreadable."""
+    p = Path(path)
+    if not p.exists():
+        return None
+    ff_res = await run_cmd([ffmpeg_exe(), "-nostdin", "-hide_banner", "-i", path], timeout=30)
+    stderr = ff_res.stderr or ""
+    if "Input #0" not in stderr and "Duration:" not in stderr:
+        return None
+    for line in stderr.splitlines():
+        if re.search(r"Stream #\d+:\d+(?:\[[^\]]+\])?(?:\([^)]+\))?:\s*Video:", line):
+            if "attached pic" in line.lower():
+                continue
+            return True
+    return False
+
+
 async def extract_audio(video_path: str, out_path: str | None = None) -> str:
     out = out_path or str(Path(video_path).with_suffix(".mp3"))
     ff = ffmpeg_exe()
-    result = await run_cmd([ff, "-y", "-i", video_path, "-vn", "-acodec", "libmp3lame", "-q:a", "4", out])
+    base_cmd = [
+        ff,
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        video_path,
+        "-map",
+        "0:a:0",
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        "-acodec",
+        "libmp3lame",
+        "-q:a",
+        "4",
+        out,
+    ]
+    result = await run_cmd(base_cmd)
     if result.returncode != 0:
-        err = (result.stderr or "")[:800]
-        if "not found" in err.lower() or result.returncode == 127:
+        raw_err = result.stderr or ""
+        if "not found" in raw_err.lower() or result.returncode == 127:
             raise RuntimeError(
                 "ffmpeg не найден. Установи: winget install Gyan.FFmpeg "
                 "или pip install imageio-ffmpeg."
             )
-        raise RuntimeError(f"ffmpeg audio extract failed: {err}")
+        if _is_no_audio_stderr(raw_err):
+            raise NoAudioStreamError("В медиафайле нет аудиодорожки")
+        # Resilient fallback for malformed timestamps/packets
+        retry_cmd = [
+            ff,
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-fflags",
+            "+genpts+igndts",
+            "-err_detect",
+            "ignore_err",
+            "-i",
+            video_path,
+            "-map",
+            "0:a:0",
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-acodec",
+            "libmp3lame",
+            "-q:a",
+            "4",
+            out,
+        ]
+        retry_res = await run_cmd(retry_cmd)
+        if retry_res.returncode != 0:
+            retry_err = retry_res.stderr or raw_err
+            if _is_no_audio_stderr(retry_err):
+                raise NoAudioStreamError("В медиафайле нет аудиодорожки")
+            raise RuntimeError(f"ffmpeg audio extract failed: {clean_ffmpeg_error(retry_err)}")
     return out
 
 
@@ -134,6 +304,10 @@ async def extract_audio_segment(video_path: str, start: float, duration: float, 
     result = await run_cmd(
         [
             ff,
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
             "-y",
             "-ss",
             str(start),
@@ -141,7 +315,13 @@ async def extract_audio_segment(video_path: str, start: float, duration: float, 
             str(duration),
             "-i",
             video_path,
+            "-map",
+            "0:a:0",
             "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
             "-acodec",
             "libmp3lame",
             "-q:a",
@@ -150,7 +330,10 @@ async def extract_audio_segment(video_path: str, start: float, duration: float, 
         ]
     )
     if result.returncode != 0:
-        raise RuntimeError(f"ffmpeg segment failed: {(result.stderr or '')[:800]}")
+        raw_err = result.stderr or ""
+        if _is_no_audio_stderr(raw_err):
+            raise NoAudioStreamError("В медиафайле нет аудиодорожки")
+        raise RuntimeError(f"ffmpeg segment failed: {clean_ffmpeg_error(raw_err)}")
     return out_path
 
 
@@ -162,16 +345,34 @@ async def split_audio_chunks(
     bitrate: str = "64k",
 ) -> list[str]:
     """Split/transcode audio into 16kHz mono MP3 chunks sized for Whisper API limits."""
-    Path(out_dir).mkdir(parents=True, exist_ok=True)
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
     seg_time = max(5, int(chunk_seconds))
-    pattern = str(Path(out_dir) / "chunk_%04d.mp3")
+    pattern = str(out_path / "chunk_%04d.mp3")
     ff = ffmpeg_exe()
+
+    def _collect_chunks() -> list[str]:
+        return sorted(str(p) for p in out_path.glob("chunk_*.mp3") if p.stat().st_size > 0)
+
+    def _clear_chunks() -> None:
+        for old in out_path.glob("chunk_*.mp3"):
+            try:
+                old.unlink()
+            except OSError:
+                pass
+
     result = await run_cmd(
         [
             ff,
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
             "-y",
             "-i",
             audio_path,
+            "-map",
+            "0:a:0",
             "-vn",
             "-ac",
             "1",
@@ -191,15 +392,102 @@ async def split_audio_chunks(
         ],
         timeout=900,
     )
-    if result.returncode != 0:
-        err = (result.stderr or "")[:800]
-        if "not found" in err.lower() or result.returncode == 127:
+    if result.returncode == 0:
+        chunks = _collect_chunks()
+        if chunks:
+            return chunks
+
+    raw_err = result.stderr or ""
+    if "not found" in raw_err.lower() or result.returncode == 127:
+        raise RuntimeError(
+            "ffmpeg не найден — невозможно нарезать длинное аудио для Whisper. "
+            "Установи: winget install Gyan.FFmpeg или pip install imageio-ffmpeg."
+        )
+    if _is_no_audio_stderr(raw_err):
+        raise NoAudioStreamError("В медиафайле нет аудиодорожки")
+
+    # Confirm whether the container has an audio stream before attempting 2-step transcode
+    has_audio = await has_audio_stream(audio_path)
+    if has_audio is False:
+        raise NoAudioStreamError("В медиафайле нет аудиодорожки")
+
+    # Fallback: normalize non-standard streams/timestamps to clean 16kHz mono PCM WAV, then segment
+    log.warning(
+        "split_audio_chunks_wav_fallback",
+        path=audio_path,
+        error=clean_ffmpeg_error(raw_err, 240),
+    )
+    _clear_chunks()
+    norm_wav = out_path / "_normalized_audio.wav"
+    try:
+        norm_res = await run_cmd(
+            [
+                ff,
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-fflags",
+                "+genpts+igndts",
+                "-err_detect",
+                "ignore_err",
+                "-i",
+                audio_path,
+                "-map",
+                "0:a:0",
+                "-vn",
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+                "-c:a",
+                "pcm_s16le",
+                str(norm_wav),
+            ],
+            timeout=900,
+        )
+        if norm_res.returncode != 0 or not norm_wav.exists() or norm_wav.stat().st_size == 0:
+            norm_err = norm_res.stderr or raw_err
+            if _is_no_audio_stderr(norm_err):
+                raise NoAudioStreamError("В медиафайле нет аудиодорожки")
+            raise RuntimeError(f"ffmpeg audio chunk split failed: {clean_ffmpeg_error(norm_err)}")
+
+        seg_res = await run_cmd(
+            [
+                ff,
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-i",
+                str(norm_wav),
+                "-acodec",
+                "libmp3lame",
+                "-b:a",
+                bitrate,
+                "-f",
+                "segment",
+                "-segment_time",
+                str(seg_time),
+                "-reset_timestamps",
+                "1",
+                pattern,
+            ],
+            timeout=900,
+        )
+        if seg_res.returncode != 0:
             raise RuntimeError(
-                "ffmpeg не найден — невозможно нарезать длинное аудио для Whisper. "
-                "Установи: winget install Gyan.FFmpeg или pip install imageio-ffmpeg."
+                f"ffmpeg audio chunk split failed: {clean_ffmpeg_error(seg_res.stderr or raw_err)}"
             )
-        raise RuntimeError(f"ffmpeg audio chunk split failed: {err}")
-    chunks = sorted(str(p) for p in Path(out_dir).glob("chunk_*.mp3") if p.stat().st_size > 0)
+    finally:
+        try:
+            norm_wav.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    chunks = _collect_chunks()
     if not chunks:
         raise RuntimeError("ffmpeg не создал ни одного аудио-чанка")
     return chunks

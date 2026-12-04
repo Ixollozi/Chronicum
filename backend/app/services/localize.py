@@ -37,7 +37,10 @@ def needs_russian_localization(text: str, *, language: str | None = None) -> boo
     return not looks_like_russian(text)
 
 
-def _chunk_lines(lines: list[str], *, max_chars: int = 4500) -> list[list[str]]:
+LOCALIZE_CHUNK_MAX_CHARS = 9500
+
+
+def _chunk_lines(lines: list[str], *, max_chars: int = LOCALIZE_CHUNK_MAX_CHARS) -> list[list[str]]:
     chunks: list[list[str]] = []
     cur: list[str] = []
     size = 0
@@ -93,14 +96,10 @@ async def localize_transcript_to_russian(
         other_lines = []
 
     system = (
-        "Ты переводишь субтитры/транскрипт видео на русский для личной базы знаний.\n"
-        "Правила:\n"
-        "- Сохрани те же таймкоды [m:ss] в начале каждой строки, по одной строке на входную.\n"
-        "- Переведи смысл на естественный русский.\n"
-        "- Названия продуктов и UI-термины оставь латиницей как есть: "
-        "CapCut, overlay, keyframe, opacity, layer, timeline, splice, blend, outline, font.\n"
-        "- Не добавляй пояснений, заголовков и кавычек вокруг всего текста.\n"
-        "- Выведи ТОЛЬКО строки транскрипта."
+        "Переведи транскрипт на естественный русский. "
+        "Сохрани таймкоды [m:ss] и строго 1 строку на каждую входную. "
+        "Названия продуктов и UI-термины (CapCut, overlay, keyframe, layer, timeline, opacity и т.п.) оставь латиницей. "
+        "Выведи ТОЛЬКО строки транскрипта, без комментариев."
     )
 
     translated: list[str] = []
@@ -109,7 +108,7 @@ async def localize_transcript_to_russian(
         for ln in chunk:
             m = _TS_LINE.match(ln.strip())
             stamps.append(m.group(1) if m else "")
-        user = "Переведи на русский:\n\n" + "\n".join(chunk)
+        user = "\n".join(chunk)
 
         async def _run(client, _system=system, _user=user):
             return await client.complete_text(_system, _user)

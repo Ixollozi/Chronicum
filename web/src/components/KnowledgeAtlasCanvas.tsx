@@ -1740,6 +1740,7 @@ const KnowledgeAtlasCanvas = forwardRef<KnowledgeAtlasHandle, Props>(
     useEffect(() => {
       return () => {
         if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
       };
     }, []);
 
@@ -1752,7 +1753,7 @@ const KnowledgeAtlasCanvas = forwardRef<KnowledgeAtlasHandle, Props>(
         <canvas
           ref={canvasRef}
           className="block h-full w-full"
-          style={{ cursor: "grab" }}
+          style={{ cursor: "grab", touchAction: "none" }}
           onPointerDown={onPointerDown}
           onPointerMove={onPointerMove}
           onPointerUp={onPointerUp}

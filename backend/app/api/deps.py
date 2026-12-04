@@ -8,7 +8,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import get_settings
 from app.db import get_session
 from app.logging_setup import get_logger
-from app.services.auth import AuthContext, decode_session_jwt, get_user, lookup_api_token
+from app.services.auth import (
+    AuthContext,
+    decode_session_jwt,
+    get_user,
+    is_session_token_revoked,
+    lookup_api_token,
+    session_token_key,
+)
 
 # Re-export for callers
 __all__ = ["AuthContext", "require_auth", "require_web_token", "scope_user_id"]
@@ -80,7 +87,7 @@ async def require_auth(
     if (
         admin_allowed
         and not admin_placeholder
-        and hmac.compare_digest(provided, admin_token)
+        and hmac.compare_digest(provided.encode("utf-8"), admin_token.encode("utf-8"))
     ):
         log.debug("auth_ok", kind="admin")
         return AuthContext(user_id=None, is_admin=True)
@@ -91,13 +98,38 @@ async def require_auth(
         if not user:
             log.warning("auth_rejected", reason="user_not_found", sub=str(jwt_payload.get("sub")))
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found")
+        token_key = session_token_key(provided, jwt_payload)
+        if await is_session_token_revoked(session, token_key):
+            log.info("auth_rejected", reason="token_revoked", user_id=user.id)
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token")
+        pwd_at = getattr(user, "password_updated_at", None)
+        if pwd_at is not None:
+            if pwd_at.tzinfo is None:
+                from datetime import timezone
+                pwd_at = pwd_at.replace(tzinfo=timezone.utc)
+            expected_us = int(pwd_at.timestamp() * 1_000_000)
+            token_pwd_us = jwt_payload.get("pwd_us")
+            if token_pwd_us is not None:
+                superseded = int(token_pwd_us) != expected_us
+            else:
+                iat = int(jwt_payload.get("iat") or 0)
+                superseded = iat < int(pwd_at.timestamp())
+            if superseded:
+                log.info("auth_rejected", reason="token_superseded_by_password_change", user_id=user.id)
+                raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token")
         log.debug("auth_ok", kind="jwt", user_id=user.id)
         return AuthContext(
             user_id=user.id,
             is_admin=False,
             email=user.email,
+            email_verified=bool(getattr(user, "email_verified", False)),
             name=user.name,
             picture_url=user.picture_url,
+            is_owner=bool(getattr(user, "is_owner", False)),
+            username=getattr(user, "username", None),
+            has_password=bool(getattr(user, "password_hash", None)),
+            token_key=token_key,
+            token_exp=int(jwt_payload.get("exp") or 0) or None,
         )
 
     pat = await lookup_api_token(session, provided)
@@ -108,8 +140,12 @@ async def require_auth(
             user_id=user.id,
             is_admin=False,
             email=user.email,
+            email_verified=bool(getattr(user, "email_verified", False)),
             name=user.name,
             picture_url=user.picture_url,
+            is_owner=bool(getattr(user, "is_owner", False)),
+            username=getattr(user, "username", None),
+            has_password=bool(getattr(user, "password_hash", None)),
         )
 
     log.info(
@@ -131,8 +167,8 @@ async def require_web_token(
     return await require_auth(authorization=authorization, token=token, session=session)
 
 
-def scope_user_id(auth: AuthContext) -> str | None:
+def scope_user_id(auth: AuthContext | None) -> str | None:
     """Owner id to stamp on creates; None for admin (orphan / shared)."""
-    if auth.is_admin:
+    if not isinstance(auth, AuthContext) or auth.is_admin:
         return None
     return auth.user_id
