@@ -17,7 +17,7 @@ const figtree = Figtree({
 });
 
 export const metadata: Metadata = {
-  metadataBase: new URL("http://127.0.0.1:3000"),
+  metadataBase: new URL(process.env.NEXT_PUBLIC_SITE_URL || "http://127.0.0.1:3000"),
   title: "Chronicum",
   description: "Персональная база знаний — кабинет материалов",
   applicationName: "Chronicum",
