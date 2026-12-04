@@ -481,3 +481,17 @@ def test_deploy_units_and_env_prod_example_exist():
         "MEDIA_DISK_RESUME_GB=7",
     ):
         assert key in env_example
+
+
+def test_log_rotation_respects_size_cap(tmp_path):
+    from app.services.media_retention import _rotate_log_if_needed
+
+    lp = tmp_path / "media-cleanup.log"
+    lp.write_bytes(b"x" * 200)
+    _rotate_log_if_needed(lp, max_bytes=100, backups=2)
+    assert not lp.exists()
+    assert (tmp_path / "media-cleanup.log.1").read_bytes() == b"x" * 200
+    lp.write_bytes(b"y" * 200)
+    _rotate_log_if_needed(lp, max_bytes=100, backups=2)
+    assert (tmp_path / "media-cleanup.log.1").read_bytes() == b"y" * 200
+    assert (tmp_path / "media-cleanup.log.2").read_bytes() == b"x" * 200
