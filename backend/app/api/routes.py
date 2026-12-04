@@ -560,6 +560,17 @@ async def create_note(
     units = split_intake_items(raw_text, mode="knowledge")
     await check_material_quota(session, auth, add_materials=max(1, len(units)), consume=False)
     if len(units) > 1 or (len(units) == 1 and units[0].kind == "url"):
+        from app.services.disk_guard import assert_media_ingest_allowed
+
+        for _u in units:
+            if _u.kind == "url":
+                try:
+                    _st = classify_url(_u.text)
+                except UnsupportedSourceError:
+                    _st = None
+                if _st in {"youtube", "instagram", "tiktok"}:
+                    assert_media_ingest_allowed(source_type=_st)
+                    break
         try:
             res = await enqueue_intake_units(
                 session,
@@ -635,6 +646,17 @@ async def create_url(
     units = split_intake_items(raw_url, mode="knowledge")
     await check_material_quota(session, auth, add_materials=max(1, len(units)), consume=False)
     if len(units) > 1:
+        from app.services.disk_guard import assert_media_ingest_allowed
+
+        for _u in units:
+            if _u.kind == "url":
+                try:
+                    _st = classify_url(_u.text)
+                except UnsupportedSourceError:
+                    _st = None
+                if _st in {"youtube", "instagram", "tiktok"}:
+                    assert_media_ingest_allowed(source_type=_st)
+                    break
         try:
             res = await enqueue_intake_units(
                 session,
@@ -671,6 +693,9 @@ async def create_url(
         source_type = classify_url(url)
     except UnsupportedSourceError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
+    from app.services.disk_guard import assert_media_ingest_allowed
+
+    assert_media_ingest_allowed(source_type=source_type)
     out = await create_material(
         session,
         source_type=source_type,
@@ -789,6 +814,9 @@ async def upload_file(
         suffix = ""
 
     settings = get_settings()
+    from app.services.disk_guard import assert_media_ingest_allowed
+
+    assert_media_ingest_allowed(settings, source_type=source_type, is_upload=True, file_size_bytes=len(head))
     max_bytes = max_upload_bytes_for_auth(auth, settings)
     max_mb_display = max(1, max_bytes // (1024 * 1024))
     await check_material_quota(session, auth, add_materials=1, upload_bytes=0, consume=False)
@@ -823,6 +851,12 @@ async def upload_file(
 
     url = (source_url or "").strip() or None
     try:
+        assert_media_ingest_allowed(
+            settings,
+            source_type=source_type,
+            is_upload=True,
+            file_size_bytes=total_written,
+        )
         await check_material_quota(
             session, auth, add_materials=1, upload_bytes=total_written, consume=False
         )

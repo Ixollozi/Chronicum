@@ -1,0 +1,27 @@
+[Unit]
+Description=Chronicum scheduled media retention cleanup
+After=chronicum-backend.service
+
+[Service]
+Type=oneshot
+User=chronicum
+Group=chronicum
+WorkingDirectory=/opt/chronicum/backend
+EnvironmentFile=/opt/chronicum/backend/.env
+Environment=PYTHONUNBUFFERED=1
+
+# Dedicated RuntimeDirectory so stopping this oneshot never removes /run/chronicum/backend.lock.
+RuntimeDirectory=chronicum-media
+ExecStart=/usr/bin/flock -n /run/chronicum-media/cleanup.lock /opt/chronicum/.venv/bin/python -m app.cli_media cleanup --mode scheduled
+SuccessExitStatus=1
+SyslogIdentifier=chronicum-media-cleanup
+
+Nice=15
+IOSchedulingClass=idle
+CPUWeight=20
+MemoryMax=200M
+TimeoutStartSec=30min
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full

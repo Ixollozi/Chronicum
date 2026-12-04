@@ -21,6 +21,8 @@ MATERIAL_EXTRA_COLUMNS: dict[str, str] = {
     "trust_level": "TEXT",
     "evidence": "JSON",
     "locked_fields": "JSON",
+    "media_state": "VARCHAR(20)",
+    "media_purged_at": "DATETIME",
 }
 
 SEARCH_FEEDBACK_EXTRA_COLUMNS: dict[str, str] = {

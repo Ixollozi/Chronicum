@@ -86,6 +86,25 @@ class Settings(BaseSettings):
     # Optional HTTP/HTTPS/SOCKS proxy URL for yt-dlp, TikTok, Instagram, and web fallback
     # (e.g. socks5h://127.0.0.1:40000 for Cloudflare WARP proxy mode).
     media_proxy_url: str = ""
+
+    # --- Media retention & disk guard ---------------------------------------------------
+    media_retention_days: int = 30
+    media_cleanup_dry_run: bool = True
+    media_derived_retention_days: int = 90
+    media_retention_min_age_hours: int = 24
+    media_cleanup_max_items: int = 500
+    media_orphan_sweep: bool = False
+    media_orphan_days: int = 7
+    media_cleanup_log_path: str = ""
+    media_disk_path: str = ""
+    media_disk_alert_gb: float = 5.0
+    media_disk_short_window_gb: float = 3.0
+    media_disk_hard_gb: float = 1.5
+    media_disk_resume_gb: float = 7.0
+    media_emergency_steps_days: str = "14,7,3,1"
+    media_alert_cooldown_min: int = 360
+    media_alert_telegram: str = "auto"
+    media_protect_usefulness_min: int = 0
     log_level: str = "INFO"
     allow_placeholder_secrets: bool = True
     web_api_token: str = "chronicum-dev-token"
@@ -327,6 +346,29 @@ def resolve_storage_root(settings: Settings | None = None) -> Path:
     if not root.is_absolute():
         root = PROJECT_ROOT / root
     return root.resolve()
+
+
+def resolve_media_cleanup_log_path(settings: Settings | None = None) -> Path:
+    """Resolve JSONL media-cleanup log path against PROJECT_ROOT when relative."""
+    cfg = settings or get_settings()
+    raw = (getattr(cfg, "media_cleanup_log_path", "") or "").strip()
+    if raw:
+        p = Path(raw)
+        return p if p.is_absolute() else (PROJECT_ROOT / p)
+    return PROJECT_ROOT / "data" / "logs" / "media-cleanup.log"
+
+
+def resolve_media_disk_path(settings: Settings | None = None) -> Path:
+    """Resolve filesystem path whose mountpoint free space is monitored."""
+    cfg = settings or get_settings()
+    raw = (getattr(cfg, "media_disk_path", "") or "").strip()
+    target = Path(raw) if raw else resolve_storage_root(cfg)
+    if not target.is_absolute():
+        target = PROJECT_ROOT / target
+    probe = target
+    while not probe.exists() and probe.parent != probe:
+        probe = probe.parent
+    return probe
 
 
 _ALLOWED_PROXY_SCHEMES = frozenset({"http", "https", "socks4", "socks4a", "socks5", "socks5h"})
