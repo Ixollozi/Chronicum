@@ -4,13 +4,50 @@ export const IDE_RULE = `Chronicum — единая база знаний пол
 Новые правила и заметки клади add_note / add_url, а не в .md репозитория.
 Токен MCP — Personal API Token из Chronicum (Настройки → IDE) после Google login. Google OAuth в MCP не открывается.`
 
+const LOCAL_DEV_ORIGIN = "http://127.0.0.1:8010"
+
+function isLoopbackHost(hostname: string): boolean {
+  const h = hostname.toLowerCase()
+  return h === "localhost" || h === "127.0.0.1" || h === "[::1]" || h === "::1"
+}
+
+function parseHttpUrl(raw: string | null | undefined): URL | null {
+  const value = (raw || "").trim()
+  if (!value) return null
+  try {
+    const url = new URL(value)
+    return url.protocol === "http:" || url.protocol === "https:" ? url : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Public API/MCP origin. A configured production domain is kept as-is; only a
+ * literal `localhost` host is rewritten to 127.0.0.1 (local dev). Without a
+ * configured URL, a non-loopback browser origin is used (reverse proxy serves
+ * /mcp/ on the same domain), otherwise the local dev API.
+ */
+export function resolveMcpOrigin(raw: string | null | undefined, browserOrigin?: string | null): string {
+  const configured = parseHttpUrl(raw)
+  if (configured) {
+    if (configured.hostname.toLowerCase() === "localhost") configured.hostname = "127.0.0.1"
+    const path = configured.pathname.replace(/\/+$/, "")
+    return `${configured.origin}${path}`
+  }
+  const browser = parseHttpUrl(browserOrigin)
+  if (browser && !isLoopbackHost(browser.hostname)) return browser.origin
+  return LOCAL_DEV_ORIGIN
+}
+
 export function apiOrigin(): string {
-  const raw = process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8010"
-  return raw.replace(/\/$/, "").replace("localhost", "127.0.0.1")
+  const browserOrigin = typeof window !== "undefined" ? window.location.origin : null
+  return resolveMcpOrigin(process.env.NEXT_PUBLIC_API_URL, browserOrigin)
 }
 
 export function mcpHttpUrl(origin = apiOrigin()): string {
-  return `${origin}/mcp`
+  const base = origin.replace(/\/+$/, "").replace(/\/mcp$/, "")
+  return `${base}/mcp/`
 }
 
 export function mcpHttpConfig(token: string, origin = apiOrigin()) {

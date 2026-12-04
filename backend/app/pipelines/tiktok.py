@@ -6,6 +6,7 @@ import threading
 import time
 from pathlib import Path
 
+from app.config import resolve_media_proxy_url
 from app.logging_setup import get_logger
 from app.net_safety import guarded_sync_client_kwargs, validate_public_http_url_sync
 from app.pipelines.browser_cookies import netscape_cookies_for_host
@@ -125,10 +126,21 @@ def _urls_from_image_post(post: dict) -> list[str]:
     return urls
 
 
-def fetch_tiktok_html(url: str, *, cookies_file: str = "", timeout: float = 20.0) -> str:
+def _effective_proxy(proxy: str | None) -> str:
+    return resolve_media_proxy_url() if proxy is None else proxy.strip()
+
+
+def fetch_tiktok_html(
+    url: str,
+    *,
+    cookies_file: str = "",
+    timeout: float = 20.0,
+    proxy: str | None = None,
+) -> str:
     """Browser-like GET; curl_cffi impersonation beats plain httpx against TikTok WAF."""
     headers = {"User-Agent": _CHROME_UA, "Referer": "https://www.tiktok.com/"}
     cookies = netscape_cookies_for_host(cookies_file, "tiktok.com") if cookies_file else {}
+    proxy_url = _effective_proxy(proxy)
     validate_public_http_url_sync(url)
     try:
         from curl_cffi import requests as creq
@@ -140,6 +152,7 @@ def fetch_tiktok_html(url: str, *, cookies_file: str = "", timeout: float = 20.0
             cookies=cookies or None,
             timeout=timeout,
             allow_redirects=True,
+            **({"proxy": proxy_url} if proxy_url else {}),
         )
         resp.raise_for_status()
         return resp.text or ""
@@ -152,6 +165,7 @@ def fetch_tiktok_html(url: str, *, cookies_file: str = "", timeout: float = 20.0
                 timeout=timeout,
                 headers=headers,
                 cookies=cookies,
+                **({"proxy": proxy_url} if proxy_url else {}),
             )
         ) as client:
             resp = client.get(url)
@@ -164,7 +178,13 @@ _TIKWM_LAST_CALL = 0.0
 _TIKWM_MIN_INTERVAL_SEC = 1.5
 
 
-def _post_tikwm_once(url: str, *, timeout: float, headers: dict[str, str]) -> dict:
+def _post_tikwm_once(
+    url: str,
+    *,
+    timeout: float,
+    headers: dict[str, str],
+    proxy: str = "",
+) -> dict:
     """Single POST to TikWM API; prefers curl_cffi (Chrome TLS), falls back to httpx."""
     try:
         from curl_cffi import requests as creq
@@ -176,6 +196,7 @@ def _post_tikwm_once(url: str, *, timeout: float, headers: dict[str, str]) -> di
             headers=headers,
             timeout=timeout,
             allow_redirects=True,
+            **({"proxy": proxy} if proxy else {}),
         )
         resp.raise_for_status()
         return resp.json()
@@ -187,6 +208,7 @@ def _post_tikwm_once(url: str, *, timeout: float, headers: dict[str, str]) -> di
                 follow_redirects=True,
                 timeout=httpx.Timeout(connect=15.0, read=timeout, write=15.0, pool=15.0),
                 headers=headers,
+                **({"proxy": proxy} if proxy else {}),
             )
         ) as client:
             resp = client.post(_TIKWM_API_URL, data={"url": url, "hd": "1"})
@@ -194,7 +216,7 @@ def _post_tikwm_once(url: str, *, timeout: float, headers: dict[str, str]) -> di
             return resp.json()
 
 
-def fetch_tiktok_tikwm(url: str, *, timeout: float = 30.0) -> dict:
+def fetch_tiktok_tikwm(url: str, *, timeout: float = 30.0, proxy: str | None = None) -> dict:
     """Fetch TikTok photo/video metadata & direct CDN URLs via TikWM JSON API.
 
     Serialized with a module lock + 1.5s pacing because TikWM's free API enforces
@@ -202,6 +224,7 @@ def fetch_tiktok_tikwm(url: str, *, timeout: float = 30.0) -> dict:
     """
     global _TIKWM_LAST_CALL
 
+    proxy_url = _effective_proxy(proxy)
     validate_public_http_url_sync(url)
     validate_public_http_url_sync(_TIKWM_API_URL)
     headers = {
@@ -216,7 +239,7 @@ def fetch_tiktok_tikwm(url: str, *, timeout: float = 30.0) -> dict:
                 time.sleep(wait)
             _TIKWM_LAST_CALL = time.monotonic()
             try:
-                payload = _post_tikwm_once(url, timeout=timeout, headers=headers)
+                payload = _post_tikwm_once(url, timeout=timeout, headers=headers, proxy=proxy_url)
             except Exception as exc:
                 last_err = str(exc) or exc.__class__.__name__
                 if attempt < 2:
@@ -245,6 +268,7 @@ def _download_image_urls(
     max_images: int = 20,
     per_image_timeout: float = 20.0,
     total_timeout: float = 90.0,
+    proxy: str = "",
 ) -> list[str]:
     import httpx
 
@@ -258,6 +282,7 @@ def _download_image_urls(
             follow_redirects=True,
             timeout=httpx.Timeout(connect=10.0, read=per_image_timeout, write=10.0, pool=10.0),
             headers=headers,
+            **({"proxy": proxy} if proxy else {}),
         )
     ) as client:
         for i, src in enumerate(capped, start=1):
@@ -280,7 +305,13 @@ def _download_image_urls(
                 from curl_cffi import requests as creq
 
                 validate_public_http_url_sync(src)
-                cresp = creq.get(src, impersonate="chrome120", headers=headers, timeout=per_image_timeout)
+                cresp = creq.get(
+                    src,
+                    impersonate="chrome120",
+                    headers=headers,
+                    timeout=per_image_timeout,
+                    **({"proxy": proxy} if proxy else {}),
+                )
                 cresp.raise_for_status()
                 dest.write_bytes(cresp.content)
                 if dest.stat().st_size > 400:
@@ -298,12 +329,14 @@ def download_tiktok_tikwm(
     max_images: int = 20,
     timeout: float = 30.0,
     total_timeout: float = 90.0,
+    proxy: str | None = None,
 ) -> MediaBundle:
     """Download TikTok photo carousel or muxed video+audio via TikWM API."""
     import httpx
 
+    proxy_url = _effective_proxy(proxy)
     out_dir.mkdir(parents=True, exist_ok=True)
-    data = fetch_tiktok_tikwm(url, timeout=timeout)
+    data = fetch_tiktok_tikwm(url, timeout=timeout, proxy=proxy_url)
 
     raw_title = str(data.get("title") or "").strip()
     author = data.get("author") if isinstance(data.get("author"), dict) else {}
@@ -324,6 +357,7 @@ def download_tiktok_tikwm(
             max_images=max_images,
             per_image_timeout=timeout,
             total_timeout=total_timeout,
+            proxy=proxy_url,
         )
         if not paths:
             raise RuntimeError("TikTok photo (tikwm): не удалось скачать слайды")
@@ -355,6 +389,7 @@ def download_tiktok_tikwm(
                     follow_redirects=True,
                     timeout=httpx.Timeout(connect=15.0, read=60.0, write=15.0, pool=15.0),
                     headers=headers,
+                    **({"proxy": proxy_url} if proxy_url else {}),
                 )
             ) as client:
                 with client.stream("GET", v_url) as resp:
@@ -392,17 +427,19 @@ def download_tiktok_images(
     *,
     cookies_file: str = "",
     timeout: float = 20.0,
+    proxy: str | None = None,
 ) -> MediaBundle:
     """Download TikTok photo-post/carousel slides via TikWM first, then HTML fallback."""
+    proxy_url = _effective_proxy(proxy)
     out_dir.mkdir(parents=True, exist_ok=True)
     tikwm_err: Exception | None = None
     try:
-        return download_tiktok_tikwm(url, out_dir, want_video=False, timeout=timeout)
+        return download_tiktok_tikwm(url, out_dir, want_video=False, timeout=timeout, proxy=proxy_url)
     except Exception as e:
         tikwm_err = e
         log.warning("tiktok_photo_tikwm_fallback_html", url=url[:120], error=str(e)[:200])
 
-    html = fetch_tiktok_html(url, cookies_file=cookies_file, timeout=timeout)
+    html = fetch_tiktok_html(url, cookies_file=cookies_file, timeout=timeout, proxy=proxy_url)
     urls = parse_tiktok_image_urls(html)
     if not urls:
         raise RuntimeError(f"TikTok photo: imagePost не найден (tikwm: {tikwm_err})")
@@ -429,6 +466,7 @@ def download_tiktok_images(
         headers=headers,
         per_image_timeout=timeout,
         total_timeout=90.0,
+        proxy=proxy_url,
     )
     if not paths:
         raise RuntimeError("TikTok photo: файлы пустые")

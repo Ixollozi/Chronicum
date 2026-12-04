@@ -1,7 +1,8 @@
 from functools import lru_cache
 from pathlib import Path
+from urllib.parse import urlparse
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _PLACEHOLDERS = {"", "replace_me", "changeme", "xxx"}
@@ -82,6 +83,9 @@ class Settings(BaseSettings):
     media_cookies_file: str = ""
     # Optional: chrome | firefox | edge — yt-dlp --cookies-from-browser
     media_cookies_from_browser: str = ""
+    # Optional HTTP/HTTPS/SOCKS proxy URL for yt-dlp, TikTok, Instagram, and web fallback
+    # (e.g. socks5h://127.0.0.1:40000 for Cloudflare WARP proxy mode).
+    media_proxy_url: str = ""
     log_level: str = "INFO"
     allow_placeholder_secrets: bool = True
     web_api_token: str = "chronicum-dev-token"
@@ -95,6 +99,9 @@ class Settings(BaseSettings):
     allow_admin_token: bool = False
     cors_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
     web_origin: str = "http://127.0.0.1:3000"
+    # Optional comma-separated extra hostnames / host:port values allowed by MCP HTTP
+    # DNS-rebinding protection behind a reverse proxy (e.g. chronicum.neosamptech.uz).
+    mcp_allowed_hosts: str = ""
     chronicum_api_url: str = ""
     chronicum_api_port: int | None = None
 
@@ -155,12 +162,33 @@ class Settings(BaseSettings):
         return v.strip().lower()
 
     @property
+    def is_production(self) -> bool:
+        return (self.app_env or "").strip().lower() in {"production", "prod"}
+
+    @model_validator(mode="after")
+    def _apply_production_hardening(self) -> "Settings":
+        if self.is_production:
+            self.dev_auto_login_owner = False
+            self.allow_admin_token = False
+            self.allow_query_token = False
+            self.api_docs_enabled = False
+            if "registration_open" not in self.model_fields_set:
+                self.registration_open = False
+            if "allow_placeholder_secrets" not in self.model_fields_set:
+                self.allow_placeholder_secrets = False
+        return self
+
+    @property
     def is_lite(self) -> bool:
         return bool(self.chronicum_lite) or self.database_url.startswith("sqlite")
 
     @property
     def is_sqlite(self) -> bool:
         return self.database_url.startswith("sqlite")
+
+    @property
+    def mcp_allowed_host_list(self) -> list[str]:
+        return [h.strip() for h in (self.mcp_allowed_hosts or "").split(",") if h.strip()]
 
     @property
     def cors_origin_list(self) -> list[str]:
@@ -261,21 +289,29 @@ class Settings(BaseSettings):
             warnings.append(
                 "DEV_AUTO_LOGIN_OWNER=true — loopback/LAN requests auto-login as owner without password or Google. Disable outside local dev."
             )
+        if self.is_production and self.registration_open:
+            warnings.append(
+                "REGISTRATION_OPEN=true in production — anyone can register a new account and consume owner AI quotas unless closed."
+            )
+        if self.is_production and self.is_lite:
+            warnings.append(
+                "Lite mode in production uses SQLite WAL — run strictly 1 uvicorn worker (--workers 1) with single-process lock."
+            )
         return warnings
 
     def validate_security_posture(self) -> None:
-        """Fail fast on insecure defaults when ALLOW_PLACEHOLDER_SECRETS=false."""
-        if self.allow_placeholder_secrets:
+        """Fail fast on insecure defaults when ALLOW_PLACEHOLDER_SECRETS=false or in production."""
+        if self.allow_placeholder_secrets and not self.is_production:
             return
         if self.is_default_web_token:
             raise RuntimeError(
                 "ALLOW_PLACEHOLDER_SECRETS=false requires a non-default WEB_API_TOKEN."
             )
-        if self.google_oauth_ready and (
+        if (self.google_oauth_ready or self.is_production) and (
             self.jwt_secret.strip() == "chronicum-dev-jwt-secret-change-me-32b" or len(self.jwt_secret) < 32
         ):
             raise RuntimeError(
-                "ALLOW_PLACEHOLDER_SECRETS=false with Google OAuth requires JWT_SECRET of 32+ random chars."
+                "ALLOW_PLACEHOLDER_SECRETS=false with Google OAuth or production requires JWT_SECRET of 32+ random chars."
             )
 
 
@@ -291,3 +327,18 @@ def resolve_storage_root(settings: Settings | None = None) -> Path:
     if not root.is_absolute():
         root = PROJECT_ROOT / root
     return root.resolve()
+
+
+_ALLOWED_PROXY_SCHEMES = frozenset({"http", "https", "socks4", "socks4a", "socks5", "socks5h"})
+
+
+def resolve_media_proxy_url(settings: Settings | None = None) -> str:
+    """Return validated MEDIA_PROXY_URL or empty string when unset."""
+    cfg = settings or get_settings()
+    raw = (getattr(cfg, "media_proxy_url", "") or "").strip()
+    if not raw:
+        return ""
+    parsed = urlparse(raw)
+    if parsed.scheme.lower() not in _ALLOWED_PROXY_SCHEMES or not parsed.hostname:
+        raise ValueError(f"Invalid MEDIA_PROXY_URL: {raw!r}")
+    return raw

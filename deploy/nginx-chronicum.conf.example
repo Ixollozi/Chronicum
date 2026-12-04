@@ -1,0 +1,143 @@
+# Chronicum vhost for the EXISTING nginx on nst-vps (45.92.173.245).
+# Ports 80/443 are owned by nginx there (CRM, landing, autoresponder), so Chronicum is added as one
+# more server_name. It does not touch the other vhosts and listens upstream only on loopback:
+#   /api/*, /health, /mcp*  -> 127.0.0.1:8010 (FastAPI, SSE / Streamable HTTP, no buffering)
+#   everything else         -> 127.0.0.1:3000 (Next.js)
+#
+# Install: /etc/nginx/sites-available/chronicum  (symlink into sites-enabled), replace the domain.
+# Upstream names are prefixed chronicum_ to avoid clashing with existing upstreams.
+# Do not put Cloudflare proxy in front of this host (100 MB body cap, 100 s idle timeout).
+#
+# ORDER OF OPERATIONS (nginx -t fails if certificate files do not exist yet):
+#   1. Install only PART 1 (HTTP :80), run: sudo nginx -t && sudo systemctl reload nginx
+#   2. DNS A record for the domain -> 45.92.173.245 must already resolve.
+#   3. sudo mkdir -p /var/www/certbot
+#      sudo certbot certonly --webroot -w /var/www/certbot -d chronicum.example.com
+#   4. Add PART 2 (HTTPS :443), then: sudo nginx -t && sudo systemctl reload nginx
+#   Renewal is handled by the certbot timer already used for the other sites; after renewal nginx
+#   needs a reload (certbot --deploy-hook "systemctl reload nginx" or existing hook).
+
+# ==================================================================== PART 1: HTTP :80
+server {
+    listen 80;
+    listen [::]:80;
+    server_name chronicum.example.com;
+
+    location /.well-known/acme-challenge/ {
+        root /var/www/certbot;
+    }
+
+    location / {
+        return 301 https://$host$request_uri;
+    }
+}
+
+# ==================================================================== PART 2: HTTPS :443
+upstream chronicum_api {
+    server 127.0.0.1:8010;
+    keepalive 16;
+}
+
+upstream chronicum_web {
+    server 127.0.0.1:3000;
+    keepalive 16;
+}
+
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    http2 on;
+    server_name chronicum.example.com;
+
+    ssl_certificate     /etc/letsencrypt/live/chronicum.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/chronicum.example.com/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_prefer_server_ciphers off;
+    ssl_session_cache shared:chronicum_ssl:10m;
+    ssl_session_timeout 1d;
+    ssl_session_tickets off;
+
+    server_tokens off;
+    client_max_body_size 210M;
+
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "DENY" always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+    add_header Permissions-Policy "camera=(), microphone=(), geolocation=()" always;
+
+    access_log /var/log/nginx/chronicum.access.log;
+    error_log  /var/log/nginx/chronicum.error.log warn;
+
+    # MCP exact path without slash: map to /mcp/ so POST does not get a redirect.
+    location = /mcp {
+        proxy_pass http://chronicum_api/mcp/;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_request_buffering off;
+        chunked_transfer_encoding on;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+
+    location /mcp/ {
+        proxy_pass http://chronicum_api;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_request_buffering off;
+        chunked_transfer_encoding on;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+
+    location /api/ {
+        proxy_pass http://chronicum_api;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_request_buffering off;
+        proxy_connect_timeout 10s;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+
+    location = /health {
+        proxy_pass http://chronicum_api;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 30s;
+    }
+
+    location / {
+        proxy_pass http://chronicum_web;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_buffering off;
+        proxy_read_timeout 300s;
+    }
+}
