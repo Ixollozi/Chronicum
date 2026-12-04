@@ -28,6 +28,8 @@ class MaterialListItem(BaseModel):
 
 class MaterialDetail(MaterialListItem):
     raw_text: str | None = None
+    has_raw_text: bool = False
+    raw_text_length: int = 0
     key_ideas: list[Any] = Field(default_factory=list)
     practical_takeaways: list[Any] = Field(default_factory=list)
     tools: list[Any] = Field(default_factory=list)
@@ -55,6 +57,12 @@ class MaterialDetail(MaterialListItem):
 class MaterialListResponse(BaseModel):
     items: list[MaterialListItem]
     total: int
+
+
+class MaterialRawTextResponse(BaseModel):
+    id: str
+    raw_text: str | None = None
+    duration_seconds: float | None = None
 
 
 class NoteCreate(BaseModel):

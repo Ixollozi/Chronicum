@@ -34,6 +34,8 @@ export type CodeBlock = {
 
 export type MaterialDetail = MaterialListItem & {
   raw_text: string | null;
+  has_raw_text?: boolean;
+  raw_text_length?: number;
   key_ideas: string[];
   practical_takeaways: string[];
   tools: string[];
@@ -477,6 +479,12 @@ export const client = {
   materialsBusy: () =>
     api<{ queued: number; processing: number; total: number }>("/api/materials/busy"),
   getMaterial: (id: string) => api<MaterialDetail>(`/api/materials/${encodeURIComponent(id)}`),
+  getMaterialCard: (id: string) =>
+    api<MaterialDetail>(`/api/materials/${encodeURIComponent(id)}?view=card`),
+  getMaterialRawText: (id: string) =>
+    api<{ id: string; raw_text: string | null; duration_seconds: number | null }>(
+      `/api/materials/${encodeURIComponent(id)}/raw-text`
+    ),
   deleteMaterial: (id: string) =>
     api<{ deleted: string[]; missing: string[]; count: number }>(
       `/api/materials/${encodeURIComponent(id)}`,

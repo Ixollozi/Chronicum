@@ -1,4 +1,4 @@
-const CACHE_NAME = "chronicum-shell-v4";
+const CACHE_NAME = "chronicum-shell-v5";
 const PRECACHE_URLS = ["/", "/archive", "/graph", "/settings", "/site.webmanifest"];
 
 self.addEventListener("install", (event) => {
@@ -33,6 +33,24 @@ self.addEventListener("fetch", (event) => {
     url.pathname === "/mcp" ||
     url.pathname.startsWith("/mcp/")
   ) {
+    return;
+  }
+
+  // Immutable content-hashed Next.js static assets: cache-first for instant repeat loads
+  if (url.pathname.startsWith("/_next/static/")) {
+    event.respondWith(
+      caches.open(CACHE_NAME).then((cache) =>
+        cache.match(req).then((cached) => {
+          if (cached) return cached;
+          return fetch(req).then((res) => {
+            if (res && res.status === 200 && res.type === "basic") {
+              cache.put(req, res.clone()).catch(() => undefined);
+            }
+            return res;
+          });
+        })
+      )
+    );
     return;
   }
 

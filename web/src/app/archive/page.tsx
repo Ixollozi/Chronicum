@@ -12,6 +12,7 @@ import {
   formatShortDate,
 } from "@/components/MaterialRow";
 import { client, isAuthError, type MaterialListItem } from "@/lib/api";
+import { prefetchMaterialCard, seedMaterialList } from "@/lib/materialCache";
 import { formatMaterialError } from "@/lib/errorFormat";
 import { sanitizeExternalUrl } from "@/lib/security";
 
@@ -95,6 +96,7 @@ export default function ArchivePage() {
   const [selectMode, setSelectMode] = useState(false);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [sheetOpen, setSheetOpen] = useState(false);
+  const [isDesktop, setIsDesktop] = useState(false);
   const [busy, setBusy] = useState(false);
   const [retryingId, setRetryingId] = useState<string | null>(null);
   const [busyTotal, setBusyTotal] = useState(0);
@@ -107,6 +109,15 @@ export default function ArchivePage() {
   useEffect(() => {
     loadedCountRef.current = items.length;
   }, [items.length]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const mq = window.matchMedia("(min-width: 1024px)");
+    const sync = () => setIsDesktop(mq.matches);
+    sync();
+    mq.addEventListener("change", sync);
+    return () => mq.removeEventListener("change", sync);
+  }, []);
 
   useEffect(() => {
     try {
@@ -141,6 +152,7 @@ export default function ArchivePage() {
           offset,
         });
         if (!append && seq !== loadSeqRef.current) return;
+        seedMaterialList(data.items);
         setTotal(data.total);
         if (append) {
           setItems((prev) => {
@@ -282,6 +294,7 @@ export default function ArchivePage() {
     setActiveId(id);
     if (showChecks) return;
     if (typeof window !== "undefined" && window.matchMedia("(max-width: 1023px)").matches) {
+      prefetchMaterialCard(id);
       setSheetOpen(true);
     }
   }
@@ -644,15 +657,17 @@ export default function ArchivePage() {
           </div>
         </div>
 
-        <aside className="lib-preview-pane hidden min-h-0 lg:block">
-          <ArchivePreview
-            item={activeItem}
-            busy={busy}
-            retrying={retryingId === activeItem?.id}
-            onRetry={(id) => void retryItem(id)}
-            onDelete={(id) => deleteIds([id])}
-          />
-        </aside>
+        {isDesktop && (
+          <aside className="lib-preview-pane hidden min-h-0 lg:block">
+            <ArchivePreview
+              item={activeItem}
+              busy={busy}
+              retrying={retryingId === activeItem?.id}
+              onRetry={(id) => void retryItem(id)}
+              onDelete={(id) => deleteIds([id])}
+            />
+          </aside>
+        )}
       </div>
 
       <p className="mt-3 hidden text-[11px] text-[var(--muted)] lg:block">

@@ -148,6 +148,9 @@ export function MaterialListen({
   speakKey: string;
 }) {
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const audioAbortRef = useRef<AbortController | null>(null);
+  const audioBlobUrlRef = useRef<string | null>(null);
+  const pendingAutoPlayRef = useRef(false);
   const ttsRef = useRef<HTMLAudioElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const runIdRef = useRef(0);
@@ -164,46 +167,44 @@ export function MaterialListen({
   const [voice, setVoice] = useState<TtsVoice>("svetlana");
   const speakTextRef = useRef(speakText);
   speakTextRef.current = speakText;
-  const voiceRef = useRef(voice);
-  voiceRef.current = voice;
 
   useEffect(() => {
     setVoice(loadVoice());
   }, []);
 
+  // Reset and release audio blob when switching material; audio loads lazily on Play.
   useEffect(() => {
-    if (!hasAudio) return;
-    let cancelled = false;
-    let objectUrl: string | null = null;
-    setLoadingAudio(true);
-    setAudioErr(null);
+    setDuration(durationSeconds || 0);
+  }, [durationSeconds]);
 
-    (async () => {
-      try {
-        const res = await fetch(apiPath(`/api/materials/${materialId}/audio`), {
-          headers: { Authorization: `Bearer ${getToken()}` },
-        });
-        if (!res.ok) throw new Error("Аудио недоступно");
-        const blob = await res.blob();
-        objectUrl = URL.createObjectURL(blob);
-        if (cancelled) {
-          URL.revokeObjectURL(objectUrl);
-          return;
-        }
-        setBlobUrl(objectUrl);
-      } catch (e) {
-        if (!cancelled) setAudioErr(e instanceof Error ? e.message : "Ошибка аудио");
-      } finally {
-        if (!cancelled) setLoadingAudio(false);
-      }
-    })();
-
+  useEffect(() => {
+    const audioEl = audioRef.current;
     return () => {
-      cancelled = true;
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
-      audioRef.current?.pause();
+      audioAbortRef.current?.abort();
+      audioAbortRef.current = null;
+      pendingAutoPlayRef.current = false;
+      if (audioBlobUrlRef.current) {
+        URL.revokeObjectURL(audioBlobUrlRef.current);
+        audioBlobUrlRef.current = null;
+      }
+      audioEl?.pause();
+      setBlobUrl(null);
+      setLoadingAudio(false);
+      setAudioErr(null);
+      setPlaying(false);
+      setCurrent(0);
     };
   }, [materialId, hasAudio]);
+
+  useEffect(() => {
+    if (!blobUrl || !pendingAutoPlayRef.current) return;
+    pendingAutoPlayRef.current = false;
+    const el = audioRef.current;
+    if (el) {
+      stopSpeak();
+      void el.play().catch(() => undefined);
+    }
+  }, [blobUrl]);
 
   function cacheKey(chunk: string, v: TtsVoice) {
     return `${v}::${chunk}`;
@@ -221,23 +222,6 @@ export function MaterialListen({
     return p;
   }
 
-  // Warm first clip as soon as the tab text is ready — click often hits cache
-  useEffect(() => {
-    const text = stripForSpeech(speakText);
-    if (!text) return;
-    const chunks = splitSpeakChunks(text);
-    if (!chunks[0]) return;
-    const ac = new AbortController();
-    void prefetchChunk(chunks[0], voiceRef.current, ac.signal).catch(() => undefined);
-    if (chunks[1]) {
-      window.setTimeout(() => {
-        void prefetchChunk(chunks[1], voiceRef.current, ac.signal).catch(() => undefined);
-      }, 120);
-    }
-    return () => ac.abort();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [speakKey, voice, speakText]);
-
   function stopSpeak() {
     runIdRef.current += 1;
     abortRef.current?.abort();
@@ -254,23 +238,49 @@ export function MaterialListen({
 
   useEffect(() => {
     return () => stopSpeak();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
     stopSpeak();
     setTtsErr(null);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [speakKey]);
 
-  function togglePlay() {
-    const el = audioRef.current;
-    if (!el || !blobUrl) return;
-    if (el.paused) {
-      stopSpeak();
-      void el.play();
-    } else {
-      el.pause();
+  async function togglePlay() {
+    if (!hasAudio) return;
+    if (blobUrl) {
+      const el = audioRef.current;
+      if (!el) return;
+      if (el.paused) {
+        stopSpeak();
+        void el.play();
+      } else {
+        el.pause();
+      }
+      return;
+    }
+    if (loadingAudio) return;
+    stopSpeak();
+    setLoadingAudio(true);
+    setAudioErr(null);
+    const ac = new AbortController();
+    audioAbortRef.current = ac;
+    try {
+      const res = await fetch(apiPath(`/api/materials/${materialId}/audio`), {
+        headers: { Authorization: `Bearer ${getToken()}` },
+        signal: ac.signal,
+      });
+      if (!res.ok) throw new Error("Аудио недоступно");
+      const blob = await res.blob();
+      if (ac.signal.aborted) return;
+      const objectUrl = URL.createObjectURL(blob);
+      audioBlobUrlRef.current = objectUrl;
+      pendingAutoPlayRef.current = true;
+      setBlobUrl(objectUrl);
+    } catch (e) {
+      if (ac.signal.aborted) return;
+      setAudioErr(e instanceof Error ? e.message : "Ошибка аудио");
+    } finally {
+      if (!ac.signal.aborted) setLoadingAudio(false);
     }
   }
 
@@ -363,8 +373,8 @@ export function MaterialListen({
           <button
             type="button"
             className="material-listen-btn"
-            disabled={!blobUrl || loadingAudio}
-            onClick={togglePlay}
+            disabled={loadingAudio}
+            onClick={() => void togglePlay()}
             aria-label={playing ? "Пауза" : "Слушать оригинал"}
           >
             {loadingAudio ? "…" : playing ? "❚❚" : "▶"}

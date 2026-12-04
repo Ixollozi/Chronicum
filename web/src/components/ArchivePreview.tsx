@@ -8,7 +8,8 @@ import {
   cleanMetaPart,
   formatShortDate,
 } from "@/components/MaterialRow";
-import { client, type MaterialDetail, type MaterialListItem } from "@/lib/api";
+import { type MaterialDetail, type MaterialListItem } from "@/lib/api";
+import { fetchMaterialCardDedup, getCachedMaterialDetail } from "@/lib/materialCache";
 import { formatMaterialError } from "@/lib/errorFormat";
 import { sanitizeExternalUrl } from "@/lib/security";
 
@@ -43,11 +44,15 @@ export function ArchivePreview({
       return;
     }
     let cancelled = false;
-    setDetail((prev) => (prev && prev.id === itemId ? prev : null));
-    setLoading(true);
+    const cached = getCachedMaterialDetail(itemId);
+    if (cached) {
+      setDetail(cached.detail);
+    } else {
+      setDetail((prev) => (prev && prev.id === itemId ? prev : null));
+    }
+    setLoading(!cached);
     setErr(null);
-    client
-      .getMaterial(itemId)
+    fetchMaterialCardDedup(itemId, { freshMs: 15_000 })
       .then((d) => {
         if (!cancelled) setDetail(d);
       })

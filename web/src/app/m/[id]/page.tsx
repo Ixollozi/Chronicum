@@ -1,15 +1,10 @@
 "use client";
 
+import dynamic from "next/dynamic";
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
-import { CodeBlocksPanel } from "@/components/CodeBlocksPanel";
-import { LinksPanel } from "@/components/LinksPanel";
 import { MaterialListen } from "@/components/MaterialListen";
-import { MaterialProcessing } from "@/components/MaterialProcessing";
-import { MomentsGallery } from "@/components/MomentsGallery";
-import { RichText } from "@/components/RichText";
-import { TranscriptView } from "@/components/TranscriptView";
 import { StatusPill, ENTRY_KIND_LABEL, cleanMetaPart, formatShortDate } from "@/components/MaterialRow";
 import {
   client,
@@ -17,8 +12,42 @@ import {
   normalizeMaterialLinks,
   type MaterialDetail,
 } from "@/lib/api";
+import {
+  fetchMaterialCardDedup,
+  fetchMaterialRawTextDedup,
+  getCachedListItem,
+  getCachedMaterialDetail,
+  invalidateMaterialCache,
+  seedMaterialDetailFromListItem,
+  setCachedMaterialDetail,
+} from "@/lib/materialCache";
 import { formatMaterialError } from "@/lib/errorFormat";
 import { sanitizeExternalUrl } from "@/lib/security";
+
+const CodeBlocksPanel = dynamic(
+  () => import("@/components/CodeBlocksPanel").then((mod) => mod.CodeBlocksPanel),
+  { ssr: false }
+);
+const LinksPanel = dynamic(
+  () => import("@/components/LinksPanel").then((mod) => mod.LinksPanel),
+  { ssr: false }
+);
+const MaterialProcessing = dynamic(
+  () => import("@/components/MaterialProcessing").then((mod) => mod.MaterialProcessing),
+  { ssr: false }
+);
+const MomentsGallery = dynamic(
+  () => import("@/components/MomentsGallery").then((mod) => mod.MomentsGallery),
+  { ssr: false }
+);
+const RichText = dynamic(
+  () => import("@/components/RichText").then((mod) => mod.RichText),
+  { ssr: false }
+);
+const TranscriptView = dynamic(
+  () => import("@/components/TranscriptView").then((mod) => mod.TranscriptView),
+  { ssr: false }
+);
 
 const SOURCE_LABEL: Record<string, string> = {
   youtube: "YouTube",
@@ -57,9 +86,19 @@ export default function MaterialPage() {
   const params = useParams<{ id: string }>();
   const router = useRouter();
   const id = params.id;
-  const [m, setM] = useState<MaterialDetail | null>(null);
+  const [m, setM] = useState<MaterialDetail | null>(() => {
+    const cached = getCachedMaterialDetail(id);
+    if (cached) return cached.detail;
+    const item = getCachedListItem(id);
+    return item ? seedMaterialDetailFromListItem(item) : null;
+  });
   const [error, setError] = useState<string | null>(null);
-  const [score, setScore] = useState(5);
+  const [score, setScore] = useState(() => {
+    const cached = getCachedMaterialDetail(id);
+    if (cached?.detail.usefulness_score) return cached.detail.usefulness_score;
+    const item = getCachedListItem(id);
+    return item?.usefulness_score ?? 5;
+  });
   const [busy, setBusy] = useState<string | null>(null);
   const [actionErr, setActionErr] = useState<string | null>(null);
   const [scoreFlash, setScoreFlash] = useState(false);
@@ -69,29 +108,57 @@ export default function MaterialPage() {
   const [showMore, setShowMore] = useState(false);
   const [touchX, setTouchX] = useState<number | null>(null);
   const [touchY, setTouchY] = useState<number | null>(null);
+  const [rawLoading, setRawLoading] = useState(false);
+  const [rawErr, setRawErr] = useState<string | null>(null);
   const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const lastFetchedRef = useRef<number>(getCachedMaterialDetail(id) ? Date.now() : 0);
 
-  const load = useCallback(async () => {
-    try {
-      const data = await client.getMaterial(id);
-      setM(data);
-      if (data.usefulness_score) setScore(data.usefulness_score);
-      setError(null);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Ошибка");
-    }
-  }, [id]);
+  const load = useCallback(
+    async (opts?: { force?: boolean; freshMs?: number }) => {
+      try {
+        const data = await fetchMaterialCardDedup(id, opts);
+        lastFetchedRef.current = Date.now();
+        setM(data);
+        if (data.usefulness_score) setScore(data.usefulness_score);
+        setError(null);
+      } catch (e) {
+        setError(e instanceof Error ? e.message : "Ошибка");
+      }
+    },
+    [id]
+  );
 
   useEffect(() => {
-    void load();
-  }, [load]);
+    const cached = getCachedMaterialDetail(id);
+    if (cached) {
+      setM(cached.detail);
+      if (cached.detail.usefulness_score) setScore(cached.detail.usefulness_score);
+      lastFetchedRef.current = Date.now() - cached.ageMs;
+    } else {
+      const item = getCachedListItem(id);
+      if (item) {
+        setM(seedMaterialDetailFromListItem(item));
+        if (item.usefulness_score) setScore(item.usefulness_score);
+      } else {
+        setM(null);
+      }
+    }
+    setRawErr(null);
+    setRawLoading(false);
+    void load({ freshMs: 15_000 });
+  }, [id, load]);
 
   const activePolling = m?.processing_status === "queued" || m?.processing_status === "processing";
 
   useEffect(() => {
-    const onFocus = () => void load();
+    const refreshIfStale = () => {
+      if (activePolling || Date.now() - lastFetchedRef.current > 60_000) {
+        void load({ force: true });
+      }
+    };
+    const onFocus = () => refreshIfStale();
     const onVis = () => {
-      if (document.visibilityState === "visible") void load();
+      if (document.visibilityState === "visible") refreshIfStale();
     };
     window.addEventListener("focus", onFocus);
     document.addEventListener("visibilitychange", onVis);
@@ -99,12 +166,12 @@ export default function MaterialPage() {
       window.removeEventListener("focus", onFocus);
       document.removeEventListener("visibilitychange", onVis);
     };
-  }, [load]);
+  }, [activePolling, load]);
 
   useEffect(() => {
     if (!activePolling) return;
     const t = setInterval(() => {
-      void load();
+      void load({ force: true });
     }, 1500);
     return () => clearInterval(t);
   }, [activePolling, load]);
@@ -137,9 +204,37 @@ export default function MaterialPage() {
     if ((m.key_moments?.length ?? 0) > 0) {
       list.push({ id: "moments", label: "Кадры" });
     }
-    if (m.raw_text) list.push({ id: "raw", label: "Текст" });
+    if (m.raw_text || m.has_raw_text) list.push({ id: "raw", label: "Текст" });
     return list;
   }, [m]);
+
+  const activeSlideId = slides[slide]?.id ?? "overview";
+
+  useEffect(() => {
+    if (activeSlideId !== "raw" || !m) return;
+    if (m.raw_text || !m.has_raw_text) return;
+    let cancelled = false;
+    setRawLoading(true);
+    setRawErr(null);
+    void fetchMaterialRawTextDedup(m.id)
+      .then((txt) => {
+        if (cancelled) return;
+        setM((prev) =>
+          prev && prev.id === m.id
+            ? { ...prev, raw_text: txt, has_raw_text: txt.length > 0, raw_text_length: txt.length }
+            : prev
+        );
+      })
+      .catch((e) => {
+        if (!cancelled) setRawErr(e instanceof Error ? e.message : "Не удалось загрузить текст");
+      })
+      .finally(() => {
+        if (!cancelled) setRawLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeSlideId, m]);
 
   useEffect(() => {
     setSlide((i) => Math.min(i, Math.max(0, slides.length - 1)));
@@ -209,6 +304,8 @@ export default function MaterialPage() {
     setShowMore(false);
     try {
       const updated = await fn();
+      setCachedMaterialDetail(updated);
+      lastFetchedRef.current = Date.now();
       setM(updated);
     } catch (e) {
       setActionErr(e instanceof Error ? e.message : "Ошибка");
@@ -299,7 +396,7 @@ export default function MaterialPage() {
               retryBusy={busy === "retry"}
               onRetry={
                 isFailed
-                  ? () => void run("retry", () => client.retry(m.id).then(() => client.getMaterial(m.id)))
+                  ? () => void run("retry", () => client.retry(m.id).then(() => client.getMaterialCard(m.id)))
                   : undefined
               }
             />
@@ -384,6 +481,8 @@ export default function MaterialPage() {
     setActionErr(null);
     try {
       const updated = await client.updateScore(m.id, n, m.usefulness_reason || undefined);
+      setCachedMaterialDetail(updated);
+      lastFetchedRef.current = Date.now();
       setM(updated);
       setScoreFlash(true);
       window.setTimeout(() => {
@@ -403,6 +502,7 @@ export default function MaterialPage() {
     setBusy("delete");
     try {
       await client.deleteMaterial(m.id);
+      invalidateMaterialCache(m.id);
       router.push("/archive");
     } catch (e) {
       setActionErr(e instanceof Error ? e.message : "Не удалось удалить");
@@ -507,7 +607,7 @@ export default function MaterialPage() {
                         disabled={!!busy}
                         onClick={() =>
                           void run("retry", () =>
-                            client.retry(m.id).then(() => client.getMaterial(m.id))
+                            client.retry(m.id).then(() => client.getMaterialCard(m.id))
                           )
                         }
                       >
@@ -676,7 +776,7 @@ export default function MaterialPage() {
                     disabled={!!busy}
                     className="deck-menu-item"
                     onClick={() =>
-                      void run("retry", () => client.retry(m.id).then(() => client.getMaterial(m.id)))
+                      void run("retry", () => client.retry(m.id).then(() => client.getMaterialCard(m.id)))
                     }
                   >
                     <span>
@@ -692,7 +792,7 @@ export default function MaterialPage() {
                     className="deck-menu-item"
                     onClick={() =>
                       void run("processFull", () =>
-                        client.processFull(m.id).then(() => client.getMaterial(m.id))
+                        client.processFull(m.id).then(() => client.getMaterialCard(m.id))
                       )
                     }
                   >
@@ -866,11 +966,21 @@ export default function MaterialPage() {
         return (
           <div className="deck-slide-inner">
             <p className="deck-kicker">Полный текст</p>
-            <TranscriptView
-              text={m.raw_text || ""}
-              durationSeconds={m.duration_seconds}
-              sourceType={m.source_type}
-            />
+            {rawErr ? (
+              <p className="deck-error">{rawErr}</p>
+            ) : rawLoading && !m.raw_text ? (
+              <div className="space-y-3 py-4">
+                <div className="archive-skeleton h-4 w-3/4" />
+                <div className="archive-skeleton h-4 w-full" />
+                <div className="archive-skeleton h-4 w-5/6" />
+              </div>
+            ) : (
+              <TranscriptView
+                text={m.raw_text || ""}
+                durationSeconds={m.duration_seconds}
+                sourceType={m.source_type}
+              />
+            )}
           </div>
         );
 

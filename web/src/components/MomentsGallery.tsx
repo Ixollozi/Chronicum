@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { apiPath, getToken } from "@/lib/api";
 
@@ -13,6 +13,8 @@ export type MomentItem = {
   visible_text?: string;
   image_relpath?: string | null;
 };
+
+type SlotState = "idle" | "loading" | "missing" | string;
 
 function fmtTime(sec: number): string {
   const s = Math.max(0, Math.floor(sec));
@@ -30,13 +32,16 @@ export function MomentsGallery({
   moments: MomentItem[];
   embedded?: boolean;
 }) {
-  const [blobUrls, setBlobUrls] = useState<(string | null)[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [slots, setSlots] = useState<SlotState[]>(() => moments.map(() => "idle"));
   const [index, setIndex] = useState<number | null>(null);
   const [visible, setVisible] = useState(false);
   const [mounted, setMounted] = useState(false);
   const closingRef = useRef(false);
   const touchRef = useRef<{ x: number; y: number } | null>(null);
+  const requestedRef = useRef<Set<number>>(new Set());
+  const createdUrlsRef = useRef<string[]>([]);
+  const aliveRef = useRef(true);
+  const cardRefs = useRef<(HTMLElement | null)[]>([]);
 
   const fingerprint = useMemo(
     () => moments.map((m) => `${m.t_sec}:${m.image_relpath || ""}`).join("|"),
@@ -47,52 +52,113 @@ export function MomentsGallery({
     setMounted(true);
   }, []);
 
-  useEffect(() => {
-    let cancelled = false;
-    const created: string[] = [];
+  const loadSlot = useCallback(
+    async (i: number) => {
+      if (i < 0 || i >= moments.length) return;
+      if (requestedRef.current.has(i)) return;
+      requestedRef.current.add(i);
+      const fname = moments[i]?.image_relpath?.split("/").pop();
+      if (!fname) {
+        setSlots((prev) => {
+          const next = [...prev];
+          next[i] = "missing";
+          return next;
+        });
+        return;
+      }
+      setSlots((prev) => {
+        const next = [...prev];
+        next[i] = "loading";
+        return next;
+      });
+      try {
+        const res = await fetch(
+          apiPath(`/api/materials/${materialId}/moments/${encodeURIComponent(fname)}`),
+          { headers: { Authorization: `Bearer ${getToken()}` } }
+        );
+        if (!res.ok) throw new Error("not ok");
+        const blob = await res.blob();
+        if (!blob.type.startsWith("image/") && blob.size < 500) throw new Error("not image");
+        const url = URL.createObjectURL(blob);
+        if (!aliveRef.current) {
+          URL.revokeObjectURL(url);
+          return;
+        }
+        createdUrlsRef.current.push(url);
+        setSlots((prev) => {
+          const next = [...prev];
+          next[i] = url;
+          return next;
+        });
+      } catch {
+        if (!aliveRef.current) return;
+        setSlots((prev) => {
+          const next = [...prev];
+          next[i] = "missing";
+          return next;
+        });
+      }
+    },
+    [materialId, moments]
+  );
 
-    async function load() {
-      setLoading(true);
-      const results = await Promise.all(
-        moments.map(async (mom) => {
-          const fname = mom.image_relpath?.split("/").pop();
-          if (!fname) return null;
-          try {
-            const res = await fetch(
-              apiPath(`/api/materials/${materialId}/moments/${encodeURIComponent(fname)}`),
-              { headers: { Authorization: `Bearer ${getToken()}` } }
-            );
-            if (!res.ok) return null;
-            const blob = await res.blob();
-            if (!blob.type.startsWith("image/") && blob.size < 500) return null;
-            const url = URL.createObjectURL(blob);
-            created.push(url);
-            return url;
-          } catch {
-            return null;
+  useEffect(() => {
+    aliveRef.current = true;
+    requestedRef.current = new Set();
+    createdUrlsRef.current = [];
+    setSlots(moments.map(() => "idle"));
+
+    // Eagerly load the first 2 visible frames; remaining frames load via IntersectionObserver
+    for (let i = 0; i < Math.min(2, moments.length); i++) {
+      void loadSlot(i);
+    }
+
+    let io: IntersectionObserver | null = null;
+    if (typeof IntersectionObserver !== "undefined") {
+      io = new IntersectionObserver(
+        (entries) => {
+          for (const entry of entries) {
+            if (!entry.isIntersecting) continue;
+            const rawIdx = (entry.target as HTMLElement).dataset.momentIdx;
+            const idx = rawIdx != null ? Number(rawIdx) : -1;
+            if (idx >= 0) {
+              void loadSlot(idx);
+              io?.unobserve(entry.target);
+            }
           }
-        })
+        },
+        { rootMargin: "240px 0px" }
       );
-      if (!cancelled) {
-        setBlobUrls(results);
-        setLoading(false);
-      } else {
-        created.forEach((u) => URL.revokeObjectURL(u));
+      cardRefs.current.forEach((el) => {
+        if (el) io?.observe(el);
+      });
+    } else {
+      for (let i = 2; i < moments.length; i++) {
+        void loadSlot(i);
       }
     }
 
-    load();
     return () => {
-      cancelled = true;
-      created.forEach((u) => URL.revokeObjectURL(u));
+      aliveRef.current = false;
+      io?.disconnect();
+      createdUrlsRef.current.forEach((u) => URL.revokeObjectURL(u));
+      createdUrlsRef.current = [];
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [materialId, fingerprint]);
 
+  function getUrl(slot: SlotState | undefined): string | null {
+    if (!slot || slot === "idle" || slot === "loading" || slot === "missing") return null;
+    return slot;
+  }
+
   function openAt(i: number) {
-    if (!blobUrls[i]) return;
+    if (!getUrl(slots[i])) return;
     closingRef.current = false;
     setIndex(i);
+    // Warm neighbor frames for smooth lightbox swiping
+    if (i > 0) void loadSlot(i - 1);
+    if (i + 1 < moments.length) void loadSlot(i + 1);
     requestAnimationFrame(() => setVisible(true));
   }
 
@@ -111,7 +177,10 @@ export function MomentsGallery({
     setIndex((i) => {
       if (i == null) return i;
       for (let j = i - 1; j >= 0; j--) {
-        if (blobUrls[j]) return j;
+        if (getUrl(slots[j])) {
+          if (j > 0) void loadSlot(j - 1);
+          return j;
+        }
       }
       return i;
     });
@@ -120,8 +189,12 @@ export function MomentsGallery({
   function goNext() {
     setIndex((i) => {
       if (i == null) return i;
-      const next = moments.findIndex((_, j) => j > i && blobUrls[j]);
-      return next >= 0 ? next : i;
+      const next = moments.findIndex((_, j) => j > i && Boolean(getUrl(slots[j])));
+      if (next >= 0) {
+        if (next + 1 < moments.length) void loadSlot(next + 1);
+        return next;
+      }
+      return i;
     });
   }
 
@@ -157,13 +230,14 @@ export function MomentsGallery({
       window.scrollTo(0, scrollY);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [index != null, blobUrls]);
+  }, [index != null, slots]);
 
-  const withImage = blobUrls.filter(Boolean).length;
+  const withImage = slots.filter((s) => Boolean(getUrl(s))).length;
+  const anyLoading = slots.some((s) => s === "loading");
   const active = index != null ? moments[index] : null;
-  const activeSrc = index != null ? blobUrls[index] : null;
-  const canPrev = index != null && blobUrls.slice(0, index).some(Boolean);
-  const canNext = index != null && blobUrls.slice(index + 1).some(Boolean);
+  const activeSrc = index != null ? getUrl(slots[index]) : null;
+  const canPrev = index != null && slots.slice(0, index).some((s) => Boolean(getUrl(s)));
+  const canNext = index != null && slots.slice(index + 1).some((s) => Boolean(getUrl(s)));
 
   const lightbox =
     mounted &&
@@ -233,6 +307,7 @@ export function MomentsGallery({
             src={activeSrc}
             alt={active.caption || "момент"}
             className="moments-lightbox-img"
+            decoding="async"
             draggable={false}
           />
           <button
@@ -260,21 +335,27 @@ export function MomentsGallery({
         <div className="mb-4 flex items-baseline justify-between gap-3">
           <h2 className="card-label">Ключевые моменты</h2>
           <p className="text-xs tabular-nums text-[var(--muted)]">
-            {loading ? "загрузка…" : `${withImage} / ${moments.length} кадров`}
+            {anyLoading && withImage === 0 ? "загрузка…" : `${withImage} / ${moments.length} кадров`}
           </p>
         </div>
       ) : (
         <p className="mb-3 text-xs tabular-nums text-[var(--muted)]">
-          {loading ? "загрузка…" : `${withImage} / ${moments.length} кадров`}
+          {anyLoading && withImage === 0 ? "загрузка…" : `${withImage} / ${moments.length} кадров`}
         </p>
       )}
 
       <div className="grid gap-4 sm:grid-cols-2">
         {moments.map((mom, i) => {
-          const src = blobUrls[i];
+          const slot = slots[i];
+          const src = getUrl(slot);
+          const isSlotLoading = slot === "idle" || slot === "loading";
           return (
             <figure
               key={`${mom.t_sec}-${i}-${mom.image_relpath || "x"}`}
+              ref={(el) => {
+                cardRefs.current[i] = el;
+              }}
+              data-moment-idx={i}
               className="overflow-hidden rounded-[var(--radius-lg)] border border-[var(--line)] bg-[var(--surface)] transition hover:border-[color-mix(in_srgb,var(--accent)_35%,var(--line))]"
             >
               {src ? (
@@ -288,6 +369,8 @@ export function MomentsGallery({
                   <img
                     src={src}
                     alt={mom.caption || "момент"}
+                    loading="lazy"
+                    decoding="async"
                     className="aspect-video w-full object-cover transition duration-200 group-hover:brightness-110"
                   />
                   <span className="absolute bottom-2 left-2 rounded-md bg-black/70 px-2 py-0.5 text-[11px] tabular-nums text-white/90">
@@ -299,7 +382,7 @@ export function MomentsGallery({
                 </button>
               ) : (
                 <div className="flex aspect-video items-center justify-center bg-black/20 text-xs text-[var(--muted)]">
-                  {loading ? (
+                  {isSlotLoading ? (
                     <span className="archive-skeleton h-3 w-16" />
                   ) : (
                     `без кадра · ${fmtTime(mom.t_sec)}`
