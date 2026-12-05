@@ -24,6 +24,9 @@ export type MaterialLink = {
   url: string;
   title?: string;
   source?: string;
+  page_title?: string | null;
+  verified?: string;
+  title_status?: string;
 };
 
 export type CodeBlock = {
@@ -78,16 +81,28 @@ export function normalizeMaterialLinks(links: Array<string | MaterialLink> | nul
   const out: MaterialLink[] = [];
   const seen = new Set<string>();
   for (const item of links) {
-    const link: MaterialLink =
-      typeof item === "string"
-        ? { url: item, title: "", source: "" }
-        : { url: item.url || "", title: item.title || "", source: item.source || "" };
-    const url = (link.url || "").trim();
+    if (typeof item === "string") {
+      const url = item.trim();
+      if (!url) continue;
+      const key = url.replace(/^https?:\/\//i, "").replace(/^www\./i, "").replace(/\/$/, "").toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ url, title: "", source: "" });
+      continue;
+    }
+    const url = (item.url || "").trim();
     if (!url) continue;
     const key = url.replace(/^https?:\/\//i, "").replace(/^www\./i, "").replace(/\/$/, "").toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
-    out.push({ ...link, url });
+    const cardTitle = (item.title || "").trim();
+    const pageTitle = (item.page_title || "").trim();
+    const title =
+      cardTitle ||
+      (pageTitle && (item.title_status || "ok") !== "blocked" && (item.title_status || "ok") !== "soft_404"
+        ? pageTitle
+        : "");
+    out.push({ ...item, url, title, source: item.source || "" });
   }
   return out;
 }

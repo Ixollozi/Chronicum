@@ -180,3 +180,93 @@ async def test_verify_github_truncated_slug_404_even_when_api_rate_limited(monke
     _patch_client(monkeypatch, handler)
     res = await verify.verify_url("https://github.com/Panniantong/agent-r")
     assert res["verified"] == "no"
+
+
+@pytest.mark.asyncio
+async def test_verify_url_escalates_403_to_web_reader(monkeypatch):
+    """WAF/403 from plain httpx should recover title via web_reader / AgentReach."""
+    verify._CACHE.clear()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            403,
+            text="<html><title>Just a moment...</title><body>Checking your browser</body></html>",
+            headers={"content-type": "text/html"},
+        )
+
+    _patch_client(monkeypatch, handler)
+
+    called: list[str] = []
+
+    async def _fake_rich(url: str, **_kw):
+        called.append(url)
+        return {
+            "verified": "yes",
+            "http_status": 200,
+            "page_title": "Epieos, the ultimate OSINT tool",
+            "title_status": "ok",
+            "reader_backend": "agent_reach:web/jina",
+        }
+
+    monkeypatch.setattr(verify, "_verify_via_web_reader", _fake_rich)
+
+    res = await verify.verify_url("https://epieos.com/")
+    assert called == ["https://epieos.com/"]
+    assert res["verified"] == "yes"
+    assert res["page_title"] == "Epieos, the ultimate OSINT tool"
+    assert res["title_status"] == "ok"
+    assert res.get("reader_backend") == "agent_reach:web/jina"
+
+
+@pytest.mark.asyncio
+async def test_verify_via_web_reader_uses_agent_reach_title(monkeypatch):
+    from app.pipelines.web_reader import WebExtractResult
+
+    async def _fake_reader(url: str, **_kw):
+        return WebExtractResult(
+            title="Epieos, the ultimate OSINT tool",
+            text="Email and phone OSINT lookup platform used by investigators.",
+            url=url,
+            backend="agent_reach:web/jina",
+        )
+
+    monkeypatch.setattr("app.pipelines.web_reader.read_web_with_agent_reach", _fake_reader)
+    rich = await verify._verify_via_web_reader("https://epieos.com/")
+    assert rich is not None
+    assert rich["verified"] == "yes"
+    assert rich["page_title"] == "Epieos, the ultimate OSINT tool"
+    assert rich["reader_backend"] == "agent_reach:web/jina"
+
+
+@pytest.mark.asyncio
+async def test_verify_links_backfills_empty_title_from_page_title(monkeypatch):
+    verify._CACHE.clear()
+
+    async def _fake_verify(url: str, **_kw):
+        return {
+            "verified": "yes",
+            "http_status": 200,
+            "page_title": "Namechk: Username & Domain Name Checker",
+            "title_status": "ok",
+        }
+
+    monkeypatch.setattr(verify, "verify_url", _fake_verify)
+    out = await verify.verify_links([{"url": "https://namechk.com/", "title": "", "source": "speech"}])
+    assert len(out) == 1
+    assert out[0]["title"] == "Namechk: Username & Domain Name Checker"
+    assert out[0]["page_title"] == "Namechk: Username & Domain Name Checker"
+
+
+@pytest.mark.asyncio
+async def test_verify_url_skips_web_reader_for_private_targets(monkeypatch):
+    verify._CACHE.clear()
+    called: list[str] = []
+
+    async def _should_not_run(url: str, **_kw):
+        called.append(url)
+        return {"verified": "yes", "http_status": 200, "page_title": "x", "title_status": "ok"}
+
+    monkeypatch.setattr(verify, "_verify_via_web_reader", _should_not_run)
+    res = await verify.verify_url("http://127.0.0.1:8010/secret")
+    assert res["verified"] == "no"
+    assert called == []

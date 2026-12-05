@@ -1,6 +1,10 @@
 """Online verification of card links (GitHub API / HEAD) with cache.
 
 Offline or timeout degrades to verified=unknown — never blocks processing.
+
+When plain httpx is blocked (Cloudflare/WAF 403/401/429/464, bot wall titles),
+escalate once via ``web_reader`` / AgentReach (Jina → Exa → curl_cffi) to recover
+the real page title — the same ladder used by ``article.extract_article``.
 """
 
 from __future__ import annotations
@@ -21,6 +25,9 @@ _TTL = 24 * 3600
 _TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title\s*>", re.IGNORECASE | re.DOTALL)
 _MAX_HTML_BYTES = 64 * 1024
 _MAX_TITLE_CHARS = 200
+# Statuses where the origin is likely reachable via hosted readers / TLS impersonation.
+_ESCALATE_HTTP_STATUSES = frozenset({401, 403, 407, 429, 464, 503, 520, 521, 522, 523, 524})
+_WEB_READER_VERIFY_TIMEOUT = 12.0
 
 # Soft-404: the server answers 200 but the page itself says "not found".
 _SOFT_404_RE = re.compile(
@@ -112,6 +119,70 @@ async def _read_html_title(client: httpx.AsyncClient, url: str) -> tuple[int, st
         return status, extract_html_title(html)
 
 
+def _needs_web_reader_escalate(result: dict) -> bool:
+    """True when plain httpx failed in a way AgentReach/curl_cffi often recovers."""
+    status = result.get("http_status")
+    title_status = result.get("title_status") or "none"
+    page_title = result.get("page_title")
+    if title_status == "blocked":
+        return True
+    if isinstance(status, int) and status in _ESCALATE_HTTP_STATUSES:
+        return True
+    # Transport / timeout / empty body with no usable title
+    if result.get("verified") == "unknown" and not page_title:
+        if status is None or (isinstance(status, int) and status >= 400):
+            return True
+    return False
+
+
+async def _verify_via_web_reader(url: str, *, timeout: float = _WEB_READER_VERIFY_TIMEOUT) -> dict | None:
+    """Recover page title via web_reader ladder; None when readers also fail."""
+    try:
+        from app.net_safety import validate_public_http_url_sync
+        from app.pipelines.web_reader import read_web_with_agent_reach
+    except Exception:
+        return None
+
+    try:
+        res = await read_web_with_agent_reach(
+            url,
+            timeout=min(max(timeout, 4.0), _WEB_READER_VERIFY_TIMEOUT),
+            max_bytes=512 * 1024,
+            validate_redirect_url=validate_public_http_url_sync,
+        )
+    except Exception:
+        return None
+    if res is None:
+        return None
+
+    title = (res.title or "").strip()
+    if not title or title.casefold() == url.casefold() or title.lower().startswith(("http://", "https://")):
+        # Prefer a heading-like first line from body when title fell back to the URL.
+        for line in (res.text or "").splitlines():
+            candidate = line.strip().lstrip("#").strip()
+            if 12 <= len(candidate) <= _MAX_TITLE_CHARS and not candidate.lower().startswith(("источник:", "автор:", "http")):
+                title = candidate
+                break
+        else:
+            return None
+
+    title = title[:_MAX_TITLE_CHARS]
+    title_status = classify_page_title(title)
+    if title_status == "soft_404":
+        verified = "no"
+    elif title_status == "blocked":
+        verified = "unknown"
+    else:
+        verified = "yes"
+    return {
+        "verified": verified,
+        "http_status": 200 if verified == "yes" else None,
+        "page_title": title,
+        "title_status": title_status,
+        "reader_backend": res.backend,
+    }
+
+
 async def _follow_redirect(url: str, *, timeout: float = 5.0) -> str | None:
     """Final URL after redirects (no body read); None when the hop fails."""
     try:
@@ -122,12 +193,13 @@ async def _follow_redirect(url: str, *, timeout: float = 5.0) -> str | None:
         return None
 
 
-async def verify_url(url: str, *, timeout: float = 5.0) -> dict:
+async def verify_url(url: str, *, timeout: float = 5.0, allow_web_reader: bool = True) -> dict:
     """Check a link and read its title.
 
     Result keys: `verified` (yes/no/unknown), `http_status`, `page_title` (GitHub repo
     API name/description or the page's `<title>`), `title_status` (ok/soft_404/blocked/none).
     A 200 page whose title says "404 / not found" is reported `verified="no"`.
+    When plain HTTP is WAF-blocked, optionally escalates to ``web_reader`` / AgentReach.
     """
     from app.services.resources import REDIRECT_WRAPPER_HOSTS, strip_url_tracking
 
@@ -136,6 +208,7 @@ async def verify_url(url: str, *, timeout: float = 5.0) -> dict:
     if hit and now - hit[0] < _TTL:
         return dict(hit[1])
     result: dict = {"verified": "unknown", "http_status": None, "page_title": None, "title_status": "none"}
+    unsafe = False
     try:
         p = urlparse(url)
         host = (p.netloc or "").lower().removeprefix("www.")
@@ -144,7 +217,11 @@ async def verify_url(url: str, *, timeout: float = 5.0) -> dict:
             final = await _follow_redirect(url, timeout=timeout)
             final_host = (urlparse(final).netloc or "").lower().removeprefix("www.") if final else ""
             if final and final_host and final_host not in REDIRECT_WRAPPER_HOSTS:
-                inner = await verify_url(strip_url_tracking(final), timeout=timeout)
+                inner = await verify_url(
+                    strip_url_tracking(final),
+                    timeout=timeout,
+                    allow_web_reader=allow_web_reader,
+                )
                 result = {**inner, "final_url": strip_url_tracking(final)}
                 _CACHE[url] = (now, result)
                 return dict(result)
@@ -191,9 +268,16 @@ async def verify_url(url: str, *, timeout: float = 5.0) -> dict:
                 }
     except UnsafeURLError:
         # Private / loopback / metadata targets are never fetched and are not valid public links.
+        unsafe = True
         result = {"verified": "no", "http_status": None, "page_title": None, "title_status": "none"}
     except Exception:
         result = {"verified": "unknown", "http_status": None, "page_title": None, "title_status": "none"}
+
+    if allow_web_reader and not unsafe and _needs_web_reader_escalate(result):
+        rich = await _verify_via_web_reader(url, timeout=max(timeout, _WEB_READER_VERIFY_TIMEOUT))
+        if rich is not None:
+            result = rich
+
     _CACHE[url] = (now, result)
     return dict(result)
 
@@ -221,8 +305,21 @@ async def verify_links(links: list[dict], *, concurrency: int = 6) -> list[dict]
             final_url = res.pop("final_url", None)
             if final_url:
                 url = final_url
-            tm = title_match(str(li.get("title") or ""), res.get("page_title"), url=url)
-            return {**li, **res, "url": url, "title_match": tm}
+            card_title = str(li.get("title") or "").strip()
+            page_title = res.get("page_title")
+            tm = title_match(card_title, page_title, url=url)
+            # Prefer a human title from the live page when the card left title blank.
+            if (
+                not card_title
+                and isinstance(page_title, str)
+                and page_title.strip()
+                and (res.get("title_status") or "") == "ok"
+            ):
+                card_title = page_title.strip()[:_MAX_TITLE_CHARS]
+            out = {**li, **res, "url": url, "title_match": tm}
+            if card_title:
+                out["title"] = card_title
+            return out
 
     checked = list(await asyncio.gather(*(_one(li) for li in items)))
     seen: set[str] = set()
