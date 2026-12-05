@@ -26,6 +26,8 @@ _DEFAULT_PYPDF_READER = PdfReader
 MAX_PDF_DOWNLOAD_BYTES = 50 * 1024 * 1024  # 50 MiB cap for remote PDF URLs
 MAX_REDIRECTS = 5
 MAX_OCR_PAGES = 25
+OCR_RENDER_DPI = 150  # 150dpi is enough for Tesseract/RapidOCR and ~2× lighter than 200dpi
+OCR_CONCURRENCY = 3
 MIN_PAGE_TEXT_CHARS = 40
 MIN_DOC_TEXT_CHARS = 80
 
@@ -38,6 +40,10 @@ _LIST_START_RE = re.compile(
 )
 _URL_RE = re.compile(r"https?://[^\s<>\"')\]]+", re.I)
 _HYPHEN_WRAP_RE = re.compile(r"([A-Za-zА-Яа-яЁё]{2,})-\n([a-zа-яё]{2,})")
+# After soft-wrap merges, hyphenated stems may sit on one line with optional junk between.
+_HYPHEN_WRAP_INLINE_RE = re.compile(
+    r"([A-Za-zА-Яа-яЁё]{2,})-\s+(?:(?:\([^)]*https?://[^)]*\)|[•·|])\s+)*([a-zа-яё]{2,})"
+)
 _WHITESPACE_RUN_RE = re.compile(r"[ \t\f\v]+")
 _MULTI_NEWLINE_RE = re.compile(r"\n{3,}")
 _FIELD_LABEL_RE = re.compile(
@@ -72,12 +78,147 @@ def _clean_unicode(text: str) -> str:
     return "\n".join(lines).strip()
 
 
+def _is_letterspaced_tokens(tokens: list[str]) -> bool:
+    """True when a line is mostly single-character tokens (design tracking / letter-spacing)."""
+    if len(tokens) < 4:
+        return False
+    singles = sum(1 for t in tokens if len(t) == 1)
+    return singles >= 4 and singles / len(tokens) >= 0.55
+
+
+def _collapse_letterspaced_words(words: list[tuple]) -> str:
+    """Rebuild a tracked/letter-spaced line using glyph x-gaps as word boundaries.
+
+    PyMuPDF `words` entries are `(x0, y0, x1, y1, text, block, line, word)`.
+    Letter gaps are typically ~1px while word gaps are ~6px on design PDFs.
+    """
+    if not words:
+        return ""
+    ordered = sorted(words, key=lambda w: (float(w[0]), float(w[1])))
+    tokens = [str(w[4] or "") for w in ordered]
+    if not _is_letterspaced_tokens(tokens):
+        return _clean_unicode(" ".join(tokens))
+
+    gaps = [float(ordered[i + 1][0]) - float(ordered[i][2]) for i in range(len(ordered) - 1)]
+    positive = sorted(g for g in gaps if g >= 0)
+    if not positive:
+        return _clean_unicode("".join(tokens))
+    # Median of the tighter half ≈ inter-letter gap; word breaks are several× larger.
+    tight = positive[: max(1, (len(positive) + 1) // 2)]
+    med = tight[len(tight) // 2]
+    word_break = max(3.5, med * 2.8)
+
+    parts: list[str] = [tokens[0]]
+    for i, gap in enumerate(gaps):
+        tok = tokens[i + 1]
+        if gap >= word_break or tok in {"—", "–", "·", "|", "/"} or parts[-1] in {"—", "–", "·", "|", "/"}:
+            parts.append(" ")
+        parts.append(tok)
+    return _clean_unicode("".join(parts))
+
+
+def _collapse_letterspaced_plain(line: str) -> str:
+    """Fallback collapse when glyph positions are unavailable (pypdf path).
+
+    Keeps punctuation as hard breaks; adjacent single letters are joined. Word
+    boundaries inside a pure tracked run may be lost — prefer the geometry path.
+    """
+    toks = [t for t in (line or "").split() if t]
+    if not _is_letterspaced_tokens(toks):
+        return line
+    out: list[str] = []
+    buf: list[str] = []
+    for t in toks:
+        if len(t) == 1 and (t.isalnum() or t.isalpha()):
+            buf.append(t)
+            continue
+        if buf:
+            out.append("".join(buf))
+            buf = []
+        out.append(t)
+    if buf:
+        out.append("".join(buf))
+    return " ".join(out)
+
+
+def _line_text_from_words(words: list[tuple]) -> str:
+    if not words:
+        return ""
+    collapsed = _collapse_letterspaced_words(words)
+    return _unwrap_block_text(collapsed)
+
+
+def _looks_like_heading(line: str) -> bool:
+    """Detect short title/section lines that must stay separate from body copy."""
+    s = (line or "").strip()
+    if not s or len(s) > 90:
+        return False
+    if _LIST_START_RE.match(s) or _FIELD_LABEL_RE.match(s):
+        return True
+    if re.match(r"^\d{1,3}\s*[—–:-]\s+\S", s):
+        return True
+    letters = [c for c in s if c.isalpha()]
+    if len(letters) >= 4:
+        upper = sum(1 for c in letters if c.isupper())
+        if upper / len(letters) >= 0.62 and len(s.split()) <= 12:
+            return True
+    return False
+
+
+def _should_merge_continuation(prev: str, nxt: str) -> bool:
+    """Join soft-wrapped paragraph fragments split across PDF blocks/lines."""
+    if not prev or not nxt:
+        return False
+    prev_last = prev.rstrip().split("\n")[-1].strip()
+    next_first = nxt.lstrip().split("\n")[0].strip()
+    if not prev_last or not next_first:
+        return False
+    if _LIST_START_RE.match(next_first) or _FIELD_LABEL_RE.match(next_first):
+        return False
+    if _looks_like_heading(prev_last) or _looks_like_heading(next_first):
+        return False
+    if prev_last[-1] in ".!?;…":
+        return False
+    # Colon often ends a label; only wrap when the tail looks like mid-sentence.
+    if prev_last[-1] == ":" and _looks_like_heading(prev_last[:-1].strip()):
+        return False
+    if next_first[0].islower():
+        return True
+    # Dangling 1–2 letter wrap tail before the remainder of the sentence
+    last_tok = prev_last.split()[-1]
+    if (
+        len(last_tok) <= 2
+        and last_tok.isalpha()
+        and prev_last[-1].isalpha()
+        and next_first[0].islower()
+    ):
+        return True
+    return False
+
+
+def _merge_page_fragments(fragments: list[str]) -> str:
+    if not fragments:
+        return ""
+    merged: list[str] = [fragments[0]]
+    for frag in fragments[1:]:
+        if _should_merge_continuation(merged[-1], frag):
+            merged[-1] = f"{merged[-1].rstrip()} {frag.lstrip()}"
+        else:
+            merged.append(frag)
+    body = "\n\n".join(merged).strip()
+    body = _HYPHEN_WRAP_RE.sub(r"\1\2", body)
+    body = _HYPHEN_WRAP_INLINE_RE.sub(r"\1\2", body)
+    return body
+
+
 def _unwrap_block_text(text: str) -> str:
     """Repair PDF hyphenation and soft line-wraps inside a text block while keeping lists/headings."""
     cleaned = _clean_unicode(text)
     if not cleaned:
         return ""
     cleaned = _HYPHEN_WRAP_RE.sub(r"\1\2", cleaned)
+    # Collapse design letter-spacing when geometry is unavailable
+    cleaned = "\n".join(_collapse_letterspaced_plain(ln) for ln in cleaned.split("\n"))
     raw_lines = [ln for ln in cleaned.split("\n") if ln]
     if len(raw_lines) <= 1:
         return cleaned
@@ -99,6 +240,9 @@ def _unwrap_block_text(text: str) -> str:
         elif prev_is_field_label:
             merged[-1] = f"{prev}: {ln}" if not prev.endswith(":") else f"{prev} {ln}"
         elif starts_lower or (not prev_ends_sentence and len(prev) >= 25 and not ln.isupper()):
+            merged[-1] = f"{prev} {ln}"
+        elif not prev_ends_sentence and len(prev) <= 40 and not ln.isupper() and not ln[:1].isdigit():
+            # Dangling short wrap tail ("…: a" / "the") before the next fragment
             merged[-1] = f"{prev} {ln}"
         else:
             merged.append(ln)
@@ -141,6 +285,21 @@ def _rect_intersects(a: tuple[float, float, float, float], b: tuple[float, float
         or a[3] + pad < b[1]
         or b[3] + pad < a[1]
     )
+
+
+def _link_belongs_to_text(
+    text_box: tuple[float, float, float, float],
+    link_box: tuple[float, float, float, float],
+) -> bool:
+    """Attach a URI only when the annotation is roughly the size of the text, not a page-wide hit area."""
+    if link_box == (0.0, 0.0, 0.0, 0.0):
+        return False
+    if not _rect_intersects(text_box, link_box):
+        return False
+    text_area = max(1.0, (text_box[2] - text_box[0]) * (text_box[3] - text_box[1]))
+    link_area = max(1.0, (link_box[2] - link_box[0]) * (link_box[3] - link_box[1]))
+    # Huge invisible hit-boxes (common in HTML-to-PDF) would otherwise spam every line.
+    return link_area <= text_area * 6.0
 
 
 def _format_toc(toc: list[Any], *, max_items: int = 25) -> str:
@@ -289,9 +448,6 @@ def _extract_with_pymupdf_sync(path: str) -> dict[str, Any]:
         for idx, page in enumerate(doc, 1):
             rect = page.rect
             h = float(rect.height or 842.0)
-            blocks_raw = page.get_text("blocks") or []
-            # Text blocks only (type == 0)
-            text_blocks = [b for b in blocks_raw if len(b) >= 7 and b[6] == 0 and str(b[4] or "").strip()]
             links_raw = page.get_links() or []
             page_links: list[tuple[tuple[float, float, float, float], str]] = []
             for lnk in links_raw:
@@ -305,14 +461,29 @@ def _extract_with_pymupdf_sync(path: str) -> dict[str, Any]:
                     box = (0.0, 0.0, 0.0, 0.0)
                 page_links.append((box, uri))
 
+            # Word boxes preserve x-gaps so letter-spaced design titles can be rebuilt.
+            words_raw = page.get_text("words") or []
+            lines_map: dict[tuple[int, int], list[tuple]] = {}
+            for w in words_raw:
+                if len(w) < 8 or not str(w[4] or "").strip():
+                    continue
+                key = (int(w[5]), int(w[6]))
+                lines_map.setdefault(key, []).append(w)
+
             block_items: list[dict[str, Any]] = []
-            for b in text_blocks:
-                box = (float(b[0]), float(b[1]), float(b[2]), float(b[3]))
-                txt = _clean_unicode(str(b[4] or ""))
+            for _key, ws in lines_map.items():
+                ws_sorted = sorted(ws, key=lambda item: float(item[0]))
+                txt = _line_text_from_words(ws_sorted)
                 if not txt:
                     continue
+                box = (
+                    float(min(w[0] for w in ws_sorted)),
+                    float(min(w[1] for w in ws_sorted)),
+                    float(max(w[2] for w in ws_sorted)),
+                    float(max(w[3] for w in ws_sorted)),
+                )
                 is_top = box[1] <= h * 0.12 and "\n" not in txt and len(txt) <= 120
-                is_bot = box[3] >= h * 0.88 and "\n" not in txt and len(txt) <= 120
+                is_bot = box[3] >= h * 0.88 and "\n" not in txt and len(txt) <= 140
                 sig = _normalize_margin_sig(txt)
                 if is_top and sig:
                     top_margin_sigs[sig] += 1
@@ -325,16 +496,21 @@ def _extract_with_pymupdf_sync(path: str) -> dict[str, Any]:
                         "is_top": is_top,
                         "is_bot": is_bot,
                         "sig": sig,
+                        "y": box[1],
+                        "x": box[0],
                     }
                 )
 
-            has_images = bool(page.get_images(full=False))
+            block_items.sort(key=lambda item: (float(item["y"]), float(item["x"])))
+            # Only probe images when the page looks empty — get_images is cheap but avoid noise.
+            has_images = False
             raw_pages.append(
                 {
                     "page_num": idx,
                     "blocks": block_items,
                     "links": page_links,
                     "has_images": has_images,
+                    "_page_ref": page,
                 }
             )
 
@@ -365,14 +541,14 @@ def _extract_with_pymupdf_sync(path: str) -> dict[str, Any]:
                 if blk["is_bot"] and sig in repeated_bot:
                     continue
 
-                unwrapped = _unwrap_block_text(txt)
+                unwrapped = txt.strip()
                 if not unwrapped:
                     continue
 
-                # Inline clickable URIs overlapping this text block
+                # Inline only tightly-scoped link annotations (skip page-wide hit boxes).
                 block_uris: list[str] = []
                 for lbox, uri in page_links:
-                    if _rect_intersects(blk["box"], lbox):
+                    if _link_belongs_to_text(blk["box"], lbox):
                         attached_uris.add(uri)
                         if uri not in unwrapped and uri not in block_uris:
                             block_uris.append(uri)
@@ -390,7 +566,7 @@ def _extract_with_pymupdf_sync(path: str) -> dict[str, Any]:
                 if uri not in attached_uris and uri not in leftover_uris:
                     leftover_uris.append(uri)
 
-            body = "\n\n".join(page_block_texts).strip()
+            body = _merge_page_fragments(page_block_texts)
             if leftover_uris:
                 body = (
                     f"{body}\n\nСсылки на странице: " + ", ".join(leftover_uris)
@@ -405,12 +581,17 @@ def _extract_with_pymupdf_sync(path: str) -> dict[str, Any]:
                     seen_global_links.add(u)
                     all_links.append(u)
 
-            needs_ocr = len(re.sub(r"\s+", "", body)) < MIN_PAGE_TEXT_CHARS and (
-                pdata["has_images"] or not body
-            )
+            needs_ocr = len(re.sub(r"\s+", "", body)) < MIN_PAGE_TEXT_CHARS
+            if needs_ocr:
+                page_ref = pdata.get("_page_ref")
+                try:
+                    pdata["has_images"] = bool(page_ref.get_images(full=False)) if page_ref is not None else False
+                except Exception:
+                    pdata["has_images"] = False
+            needs_ocr = needs_ocr and (pdata["has_images"] or not body)
             if needs_ocr and ocr_budget > 0:
                 try:
-                    pix = doc[pno - 1].get_pixmap(dpi=200)
+                    pix = doc[pno - 1].get_pixmap(dpi=OCR_RENDER_DPI)
                     ocr_renders[pno] = pix.tobytes("png")
                     ocr_budget -= 1
                 except Exception as exc:
@@ -423,6 +604,10 @@ def _extract_with_pymupdf_sync(path: str) -> dict[str, Any]:
                     "needs_ocr": needs_ocr,
                 }
             )
+
+        # Drop live page handles before closing the document.
+        for pdata in raw_pages:
+            pdata.pop("_page_ref", None)
 
         return {
             "title": title,
@@ -526,7 +711,7 @@ def _extract_with_pypdf_sync(path: str) -> PdfExtractionResult:
         )
 
     try:
-        images = convert_from_path(path, dpi=200)
+        images = convert_from_path(path, dpi=OCR_RENDER_DPI)
         ocr_parts = [
             _clean_unicode(pytesseract.image_to_string(img, lang="rus+eng"))
             for img in images[:MAX_OCR_PAGES]
@@ -616,22 +801,32 @@ async def extract_pdf_document(
     warnings: list[str] = []
 
     if ocr_renders:
-        for pg in pages:
-            pno = pg["page_num"]
-            png_bytes = ocr_renders.get(pno)
-            if not png_bytes:
+        sem = asyncio.Semaphore(OCR_CONCURRENCY)
+        page_by_num = {pg["page_num"]: pg for pg in pages}
+
+        async def _ocr_one(pno: int, png_bytes: bytes) -> tuple[int, str]:
+            async with sem:
+                text = await _ocr_rendered_page(
+                    png_bytes,
+                    page_num=pno,
+                    settings=cfg,
+                    session=session,
+                )
+                return pno, text
+
+        ocr_results = await asyncio.gather(
+            *[_ocr_one(pno, png) for pno, png in ocr_renders.items()]
+        )
+        for pno, ocr_text in ocr_results:
+            if not ocr_text:
                 continue
-            ocr_text = await _ocr_rendered_page(
-                png_bytes,
-                page_num=pno,
-                settings=cfg,
-                session=session,
-            )
-            if ocr_text:
-                used_ocr = True
-                ocr_pages += 1
-                pg["ocr"] = True
-                pg["text"] = f"{pg['text']}\n\n{ocr_text}".strip() if pg["text"] else ocr_text
+            pg = page_by_num.get(pno)
+            if pg is None:
+                continue
+            used_ocr = True
+            ocr_pages += 1
+            pg["ocr"] = True
+            pg["text"] = f"{pg['text']}\n\n{ocr_text}".strip() if pg["text"] else ocr_text
 
     if page_count > MAX_OCR_PAGES and is_scanned:
         warnings.append(f"OCR ограничен первыми {MAX_OCR_PAGES} из {page_count} страниц.")
