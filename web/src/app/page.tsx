@@ -22,6 +22,19 @@ function looksLikeUrlOrNote(text: string): boolean {
   return false;
 }
 
+function looksLikeSourceUrl(text: string): boolean {
+  const t = text.trim();
+  if (!t) return false;
+  return /^https?:\/\//i.test(t) || /instagram\.com|youtu\.be|youtube\.com|tiktok\.com/i.test(t);
+}
+
+function formatAttachSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "";
+  if (bytes < 1024) return `${bytes} Б`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes < 10_240 ? 1 : 0)} КБ`;
+  return `${(bytes / (1024 * 1024)).toFixed(bytes < 10 * 1024 * 1024 ? 1 : 0)} МБ`;
+}
+
 const MODES: { id: ComposerMode; label: string; hint: string; placeholder: string }[] = [
   {
     id: "auto",
@@ -63,6 +76,7 @@ export default function HomePage() {
   const suggestRef = useRef<HTMLDivElement>(null);
   const modeMenuRef = useRef<HTMLDivElement>(null);
   const [text, setText] = useState("");
+  const [pendingFile, setPendingFile] = useState<File | null>(null);
   const [mode, setMode] = useState<ComposerMode>("auto");
   const [modeOpen, setModeOpen] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -78,9 +92,12 @@ export default function HomePage() {
   const refuseMessage = result?.intent === "refuse" ? result.answer : null;
   const hasAnswer = hasSearchAnswer;
   const activeMode = MODES.find((m) => m.id === mode) || MODES[0]!;
+  const canSubmit = Boolean(pendingFile || text.trim()) && !busy;
   const composerPlaceholder = hasSearchAnswer
     ? "Уточните или задайте новый вопрос…"
-    : activeMode.placeholder;
+    : pendingFile
+      ? "Подпись или ссылка к файлу (необязательно)…"
+      : activeMode.placeholder;
 
   useEffect(() => {
     const vv = window.visualViewport;
@@ -142,16 +159,54 @@ export default function HomePage() {
     return () => document.removeEventListener("mousedown", onPointer);
   }, [suggestOpen, modeOpen]);
 
+  function clearPendingFile() {
+    setPendingFile(null);
+    if (fileRef.current) fileRef.current.value = "";
+  }
+
+  function onPickFile(file: File | null) {
+    if (!file) return;
+    setPendingFile(file);
+    setError(null);
+    setShowSuggest(false);
+    setModeOpen(false);
+    if (result?.intent === "refuse") setResult(null);
+    // Keep focus in the text field so the user can add a caption before Submit.
+    window.requestAnimationFrame(() => textRef.current?.focus());
+  }
+
   async function onSubmit(e: FormEvent) {
     e.preventDefault();
     const value = text.trim();
-    if (!value || busy) return;
+    if (busy || (!pendingFile && !value)) return;
     setBusy(true);
     setError(null);
     setResult(null);
     setFeedback(null);
     setShowSuggest(false);
     try {
+      if (pendingFile) {
+        const kind = pendingFile.type.startsWith("audio/")
+          ? "voice"
+          : pendingFile.type.startsWith("video/")
+            ? "video"
+            : undefined;
+        const sourceUrl = looksLikeSourceUrl(value) ? value : undefined;
+        const caption = value && !sourceUrl ? value : undefined;
+        const res = await client.upload(pendingFile, kind, sourceUrl);
+        if (caption) {
+          try {
+            await client.patchMaterial(res.id, { summary: caption });
+          } catch {
+            /* non-fatal: file already queued */
+          }
+        }
+        setText("");
+        clearPendingFile();
+        router.push(`/m/${res.id}`);
+        return;
+      }
+
       const res = await client.composer(value, mode);
       if (res.sources?.length) seedMaterialList(res.sources);
       setResult(res);
@@ -170,31 +225,6 @@ export default function HomePage() {
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Ошибка");
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function onFile(file: File | null) {
-    if (!file) return;
-    setBusy(true);
-    setError(null);
-    setShowSuggest(false);
-    try {
-      const kind = file.type.startsWith("audio/")
-        ? "voice"
-        : file.type.startsWith("video/")
-          ? "video"
-          : undefined;
-      const maybeUrl = text.trim();
-      const sourceUrl =
-        /^https?:\/\//i.test(maybeUrl) || /instagram\.com|youtu\.be|youtube\.com|tiktok\.com/i.test(maybeUrl)
-          ? maybeUrl
-          : undefined;
-      const res = await client.upload(file, kind, sourceUrl);
-      router.push(`/m/${res.id}`);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Ошибка загрузки");
     } finally {
       setBusy(false);
     }
@@ -345,13 +375,50 @@ export default function HomePage() {
           </div>
         )}
 
-        <div className="composer-shell flex items-end gap-2 rounded-[1.35rem] border border-[var(--line)] bg-[var(--surface)] px-3 py-2 shadow-[0_20px_60px_rgba(0,0,0,0.28)] transition focus-within:border-[var(--accent)] focus-within:bg-[var(--surface-hover)]">
+        <div className="composer-shell flex flex-col gap-2 rounded-[1.35rem] border border-[var(--line)] bg-[var(--surface)] px-3 py-2 shadow-[0_20px_60px_rgba(0,0,0,0.28)] transition focus-within:border-[var(--accent)] focus-within:bg-[var(--surface-hover)]">
+          {pendingFile && (
+            <div className="composer-attach-chip" role="status" aria-live="polite">
+              <span className="composer-attach-chip-mark" aria-hidden>
+                <svg width="14" height="14" viewBox="0 0 14 14" fill="none">
+                  <path
+                    d="M8.4 3.4 4.55 7.25a2.1 2.1 0 0 0 3 3L11.1 6.7a3.15 3.15 0 0 0-4.45-4.45L3.1 5.8a4.2 4.2 0 0 0 5.95 5.95"
+                    stroke="currentColor"
+                    strokeWidth="1.35"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </svg>
+              </span>
+              <span className="composer-attach-chip-body min-w-0">
+                <span className="composer-attach-chip-name truncate" title={pendingFile.name}>
+                  {pendingFile.name}
+                </span>
+                {formatAttachSize(pendingFile.size) && (
+                  <span className="composer-attach-chip-meta">{formatAttachSize(pendingFile.size)}</span>
+                )}
+              </span>
+              <button
+                type="button"
+                className="composer-attach-chip-clear"
+                aria-label="Убрать файл"
+                title="Убрать файл"
+                disabled={busy}
+                onClick={clearPendingFile}
+              >
+                ✕
+              </button>
+            </div>
+          )}
+
+          <div className="flex items-end gap-2">
           <button
             type="button"
             aria-label="Прикрепить файл или аудио"
-            title="Файл, аудио или видео"
+            title="Файл, аудио или видео — отправится вместе с текстом"
+            data-active={pendingFile ? "true" : undefined}
+            disabled={busy}
             onClick={() => fileRef.current?.click()}
-            className="composer-attach mb-1 flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-[var(--line)] text-lg text-[var(--muted)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+            className="composer-attach mb-1 flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-[var(--line)] text-lg text-[var(--muted)] hover:border-[var(--accent)] hover:text-[var(--accent)] data-[active=true]:border-[var(--accent)] data-[active=true]:text-[var(--accent)]"
           >
             +
           </button>
@@ -363,7 +430,7 @@ export default function HomePage() {
             onChange={(e) => {
               const f = e.target.files?.[0] || null;
               e.target.value = "";
-              void onFile(f);
+              onPickFile(f);
             }}
           />
 
@@ -481,12 +548,13 @@ export default function HomePage() {
           />
           <button
             type="submit"
-            disabled={busy || !text.trim()}
+            disabled={!canSubmit}
             aria-label={busy ? "Отправка" : "Отправить"}
             className="composer-send mb-1 flex h-11 min-w-11 shrink-0 items-center justify-center rounded-full border border-[var(--accent)] bg-[var(--accent)] px-3.5 text-sm text-[var(--btn-fg)] disabled:opacity-40"
           >
             {busy ? "…" : "↑"}
           </button>
+          </div>
         </div>
 
         {suggestOpen && (
@@ -513,7 +581,9 @@ export default function HomePage() {
 
         {!hasSearchAnswer && !suggestOpen && !refuseMessage && (
           <p className="composer-kbd-hint composer-kbd-desktop mt-3 text-center text-xs text-[var(--muted)]">
-            {activeMode.hint} · Enter — отправить · Shift+Enter — новая строка
+            {pendingFile
+              ? "Файл прикреплён · Enter — отправить · можно добавить подпись"
+              : `${activeMode.hint} · Enter — отправить · Shift+Enter — новая строка`}
           </p>
         )}
       </form>
