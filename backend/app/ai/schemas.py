@@ -257,7 +257,101 @@ class KnowledgeCard(BaseModel):
             return True
         return False
 
+    _SCHEMA_ECHO_REASONS = frozenset(
+        {
+            "profile fit + weakest signal",
+            "profile fit + weakest signal.",
+            "коротко: самый сильный и самый слабый фактор",
+            "коротко: сильный и слабый фактор",
+        }
+    )
+
+    def _is_schema_echo_signals(self) -> bool:
+        """LLM copied JSON-schema placeholder 1s / template reason → crush score to ~1."""
+        s = self.usefulness_signals
+        reason = (self.usefulness_reason or "").strip().lower()
+        if reason in self._SCHEMA_ECHO_REASONS:
+            return True
+        return (
+            s.actionability == 1
+            and s.novelty == 1
+            and s.specificity == 1
+            and s.reuse_likelihood == 1
+            and int(s.personal_fit) == 1
+        )
+
+    def _estimate_signals_from_content(self) -> UsefulnessSignals:
+        """Recover mid/high signals from card body when the model echoed schema placeholders."""
+        dig = digest_lines(self.digest)
+        ta = [str(x).strip() for x in (self.practical_takeaways or []) if str(x).strip()]
+        tools = [str(x).strip() for x in (self.tools or []) if str(x).strip()]
+        codes = self.code_blocks or []
+        blob = " ".join(
+            [
+                self.title or "",
+                self.summary or "",
+                self.main_idea or "",
+                " ".join(dig),
+                " ".join(ta),
+            ]
+        ).lower()
+        procedural = bool(
+            re.search(
+                r"\b(шаг\s*\d|how\s+to|установи|настрой|запусти|скопируй|создай|добавь\s+в)\b",
+                blob,
+                re.I,
+            )
+        )
+        has_substance = bool(dig or ta or tools or codes or (self.summary or "").strip())
+
+        actionability = 2
+        if ta or dig:
+            actionability = 3
+        if procedural or codes or len(ta) >= 2:
+            actionability = 4
+        if procedural and (codes or len(ta) >= 3):
+            actionability = 5
+
+        specificity = 2
+        if tools or len(dig) >= 2:
+            specificity = 3
+        if tools and (ta or codes or procedural):
+            specificity = 4
+        if len(tools) >= 2 and (procedural or codes):
+            specificity = 5
+
+        reuse = 3 if has_substance else 2
+        if procedural or codes or len(ta) >= 2:
+            reuse = 4
+
+        # Neutral defaults: unknown novelty, no profile → personal_fit=3
+        return UsefulnessSignals(
+            actionability=actionability,
+            novelty=3,
+            specificity=specificity,
+            reuse_likelihood=reuse,
+            personal_fit=3,
+        )
+
+    def _reason_from_signals(self, s: UsefulnessSignals) -> str:
+        dims = {
+            "actionability": s.actionability,
+            "reuse": s.reuse_likelihood,
+            "specificity": s.specificity,
+            "novelty": s.novelty,
+            "personal_fit": s.personal_fit,
+        }
+        strongest = max(dims, key=dims.get)
+        weakest = min(dims, key=dims.get)
+        return f"{strongest}={dims[strongest]}, weakest {weakest}={dims[weakest]}"
+
     def _calibrate_usefulness(self) -> None:
+        if self._is_schema_echo_signals():
+            self.usefulness_signals = self._estimate_signals_from_content()
+            reason = (self.usefulness_reason or "").strip().lower()
+            if reason in self._SCHEMA_ECHO_REASONS or not (self.usefulness_reason or "").strip():
+                self.usefulness_reason = self._reason_from_signals(self.usefulness_signals)
+
         s = self.usefulness_signals
         # Base quality from 4 signals (personal_fit applied after)
         w = (
