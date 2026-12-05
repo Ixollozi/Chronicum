@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import re
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -96,6 +97,57 @@ def _make_encrypted_pdf(path: Path) -> None:
         owner_pw="ownerpass",
     )
     doc.close()
+
+
+def _fake_word(x0: float, text: str, *, width: float = 4.0, y0: float = 70.0):
+    """Minimal PyMuPDF-like word tuple: (x0,y0,x1,y1,text,block,line,word)."""
+    return (x0, y0, x0 + width, y0 + 10.0, text, 0, 0, 0)
+
+
+def test_collapse_letterspaced_words_uses_gap_thresholds():
+    # Gaps ~1 between letters, ~6 between words — mirrors Levi Lab design PDFs.
+    words = []
+    x = 40.0
+    for ch in "00":
+        words.append(_fake_word(x, ch))
+        x += 5.1  # width 4 + gap 1.1
+    x += 5.0  # word gap before dash
+    words.append(_fake_word(x, "—", width=5.0))
+    x += 5.0 + 6.0
+    for token in ["A", "N", "T", "E", "S"]:
+        words.append(_fake_word(x, token))
+        x += 5.1
+    x += 5.0
+    for token in ["D", "E"]:
+        words.append(_fake_word(x, token))
+        x += 5.1
+    x += 5.0
+    for token in list("COMEÇAR"):
+        words.append(_fake_word(x, token))
+        x += 5.1
+
+    collapsed = pdf_mod._collapse_letterspaced_words(words)
+    assert collapsed == "00 — ANTES DE COMEÇAR"
+    assert "A N T E S" not in collapsed
+
+
+@pytest.mark.asyncio
+async def test_softwrap_dangling_tail_merged_across_lines(tmp_path: Path):
+    pdf_path = tmp_path / "softwrap.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page(width=595, height=842)
+    page.insert_text((40, 72), "Do boneco parado ao vivo: a", fontsize=12, fontname="helv")
+    page.insert_text((40, 90), "imagem e o video no Kling.", fontsize=12, fontname="helv")
+    page.insert_text((40, 130), "00 — ANTES DE COMECAR", fontsize=14, fontname="helv")
+    page.insert_text((40, 160), "Um estudio que nao existe.", fontsize=12, fontname="helv")
+    doc.set_metadata({"title": "Guia softwrap", "author": "Levi Lab"})
+    doc.save(str(pdf_path))
+    doc.close()
+
+    res = await pdf_mod.extract_pdf_document(str(pdf_path))
+    assert re.search(r"vivo:\s*a\s+imagem", res.text, re.I)
+    assert "COMECAR Um estudio" not in res.text
+    assert "ANTES DE COMECAR" in res.text
 
 
 @pytest.mark.asyncio
