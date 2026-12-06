@@ -21,7 +21,45 @@ from app.main import app as fastapi_app
 from app.models import EntryKind, Material, ProcessingStatus
 from app.services import composer as composer_mod
 from app.services import queue as queue_mod
-from app.services.intake_splitter import extract_clean_urls, split_intake_items
+from app.services.intake_splitter import (
+    extract_clean_urls,
+    has_one_card_intent,
+    split_intake_items,
+)
+
+_JOB_SEARCH_CHANNELS_LIST = (
+    "Поиск работы\n"
+    "\n"
+    "Каналы:\n"
+    "https://t.me/easy_python_job\n"
+    "https://t.me/remote_python_jobs\n"
+    "https://t.me/pythonrabota\n"
+    "https://t.me/job_python\n"
+    "https://t.me/p_rabota\n"
+    "https://t.me/uzdev_jobs\n"
+    "https://t.me/relocatesme\n"
+    "https://t.me/uzpythonjobs\n"
+    "https://t.me/pythonpythonjobs\n"
+    "https://t.me/python_djangojobs\n"
+    "https://t.me/young_intern\n"
+    "https://t.me/pythonl\n"
+    "https://t.me/ITworksUz\n"
+    "@holder_job_devs\n"
+    "\n"
+    "Группы:\n"
+    "https://t.me/jobs_it\n"
+    "https://t.me/python_django_work\n"
+    "https://t.me/python_jobs\n"
+    "@django_jobs\n"
+    "\n"
+    "Джоб-борды (удалёнка): arc.dev, remoteok.com, weworkremotely.com, remote.co, "
+    "jobspresso.co, himalayas.app, nodesk.co\n"
+    "Фриланс: toptal.com, upwork.com, guru.com, freelancer.com\n"
+    "Стартапы: wellfound.com, workatastartup.com, ycombinator.com/jobs\n"
+    "Агрегаторы: linkedin.com, glassdoor.com, indeed.com, simplyhired.com\n"
+    "Python/Backend: pythonjobshq.com, djangojobs.net, fastapijobs.com\n"
+    "Совет: для первого захода — arc.dev + wellfound + LinkedIn Remote.\n"
+)
 
 
 async def _make_session_factory(tmp_path: Path, name: str = "batch_test.db"):
@@ -181,6 +219,42 @@ def test_url_with_query_mark_not_misclassified_as_search():
         == "batch"
     )
     assert composer_mod.classify_intent("Как работает RAG?") == "search"
+
+
+def test_job_search_channel_list_splits_without_one_card_intent():
+    """Multi t.me / board paste (Поиск работы) still becomes many URL cards by default."""
+    units = split_intake_items(_JOB_SEARCH_CHANNELS_LIST, mode="auto")
+    url_units = [u for u in units if u.kind == "url"]
+    assert len(url_units) >= 15
+    assert not has_one_card_intent(_JOB_SEARCH_CHANNELS_LIST)
+    assert composer_mod.classify_intent(_JOB_SEARCH_CHANNELS_LIST) == "batch"
+
+
+def test_one_card_intent_keeps_job_search_list_as_single_note():
+    """Explicit RU/EN one-card request → one note unit, no URL-line split."""
+    ru = "Сделай одной карточкой\n\n" + _JOB_SEARCH_CHANNELS_LIST
+    assert has_one_card_intent(ru)
+    ru_units = split_intake_items(ru, mode="auto")
+    assert len(ru_units) == 1
+    assert ru_units[0].kind == "note"
+    assert "https://t.me/easy_python_job" in ru_units[0].text
+    assert "remoteok.com" in ru_units[0].text
+    assert "одной карточкой" not in ru_units[0].text.lower()
+    assert composer_mod.classify_intent(ru) == "note"
+
+    en = "keep as one note\n\n" + _JOB_SEARCH_CHANNELS_LIST
+    en_units = split_intake_items(en, mode="auto")
+    assert len(en_units) == 1
+    assert en_units[0].kind == "note"
+    assert "t.me/python_jobs" in en_units[0].text
+
+    inline = "Поиск работы — не дробить\nhttps://t.me/a\nhttps://t.me/b\n"
+    assert has_one_card_intent(inline)
+    inline_units = split_intake_items(inline, mode="knowledge")
+    assert len(inline_units) == 1
+    assert inline_units[0].kind == "note"
+    assert "https://t.me/a" in inline_units[0].text
+    assert "https://t.me/b" in inline_units[0].text
 
 
 # ---------------------------------------------------------------------------
