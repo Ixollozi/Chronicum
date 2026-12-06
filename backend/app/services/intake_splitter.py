@@ -63,6 +63,28 @@ _INSTRUCTIONAL_HEADER_RE = re.compile(
     re.I,
 )
 
+# Explicit "keep as one card" override — skips URL/list batch splitting (AGE-66).
+# Matched near the start of the paste (preamble), not deep inside body content.
+_ONE_CARD_INTENT_RE = re.compile(
+    r"(?:"
+    r"(?:пожалуйста\s+|pls\s+|please\s+)?"
+    r"(?:сделай|сохрани|добавь|закинь|запиши|держи)?\s*"
+    r"(?:это\s+|вс[её]\s+|весь\s+(?:текст|список)\s+)?"
+    r"(?:в\s+)?"
+    r"(?:одн(?:у|ой)\s+(?:карточк\w*|заметк\w*)|одной?\s+карточк\w*)"
+    r"|не\s+(?:дроби(?:ть)?|разбива(?:й|ть)|разделя(?:й|ть)|сплит(?:ить|уй)?)"
+    r"|без\s+(?:дроблени\w*|разбиени\w*|сплита)"
+    r"|keep\s+(?:it\s+|this\s+|everything\s+)?as\s+one(?:\s+(?:card|note|item))?"
+    r"|(?:as\s+)?(?:one|a\s+single|single)\s+(?:card|note)"
+    r"|don'?t\s+split|do\s+not\s+split|no\s+split(?:ting)?"
+    r")",
+    re.I,
+)
+_ONE_CARD_LINE_ONLY_RE = re.compile(
+    rf"^\s*(?:[-*•]\s+)?{_ONE_CARD_INTENT_RE.pattern}\s*[.!…]?\s*$",
+    re.I,
+)
+
 _URL_TRAILING_PUNCT = ".,;:!?\"'<>]}"
 
 
@@ -614,6 +636,60 @@ def _dedupe_units(units: list[IntakeUnit]) -> list[IntakeUnit]:
     return out
 
 
+def _preamble_window(text: str, *, max_lines: int = 4, max_chars: int = 320) -> str:
+    """First few non-empty lines / chars where one-card directives usually live."""
+    lines: list[str] = []
+    for ln in (text or "").splitlines():
+        if not ln.strip():
+            if lines:
+                break
+            continue
+        lines.append(ln.strip())
+        if len(lines) >= max_lines:
+            break
+    window = "\n".join(lines)
+    return window[:max_chars]
+
+
+def has_one_card_intent(text: str) -> bool:
+    """True when the user explicitly asks to keep the paste as a single card/note."""
+    preamble = _preamble_window(text)
+    if not preamble:
+        return False
+    if _ONE_CARD_INTENT_RE.search(preamble):
+        return True
+    # Allow a dedicated directive line slightly later (still near the top)
+    for ln in (text or "").splitlines()[:8]:
+        if _ONE_CARD_LINE_ONLY_RE.match(ln):
+            return True
+    return False
+
+
+def _strip_one_card_intent(text: str) -> str:
+    """Remove the one-card directive so it does not pollute the saved note body."""
+    raw = text or ""
+    lines = raw.splitlines()
+    out: list[str] = []
+    stripped_once = False
+    for i, ln in enumerate(lines):
+        if not stripped_once and _ONE_CARD_LINE_ONLY_RE.match(ln):
+            stripped_once = True
+            continue
+        if not stripped_once and i < 4 and _ONE_CARD_INTENT_RE.search(ln):
+            cleaned = _ONE_CARD_INTENT_RE.sub("", ln, count=1)
+            cleaned = re.sub(r"\s*[—–\-:|]\s*$", "", cleaned).strip(" \t,;.")
+            cleaned = re.sub(r"^\s*[—–\-:|]\s*", "", cleaned).strip()
+            stripped_once = True
+            if cleaned:
+                out.append(cleaned)
+            continue
+        out.append(ln)
+
+    result = "\n".join(out).strip()
+    # Collapse leading blank lines left after stripping a header directive
+    return result or raw.strip()
+
+
 def split_intake_items(text: str, *, mode: str = "auto") -> list[IntakeUnit]:
     """Split user input into one or more independent IntakeUnits (URLs and/or notes/tasks/rules)."""
     raw = (text or "").strip()
@@ -621,6 +697,13 @@ def split_intake_items(text: str, *, mode: str = "auto") -> list[IntakeUnit]:
         return []
 
     default_kind = _default_entry_kind(mode)
+
+    # Explicit override: whole paste stays one note (no URL-line / list batch split).
+    if has_one_card_intent(raw):
+        kept = _strip_one_card_intent(raw)
+        cleaned, item_kind = _infer_prefix_entry_kind(kept, default_kind, mode=mode)
+        return [IntakeUnit(kind="note", text=cleaned or kept or raw, entry_kind=item_kind)]
+
     masked, code_blocks = _mask_code_blocks(raw)
     divider_blocks = _split_by_dividers(masked)
     has_dividers = len(divider_blocks) >= 2
