@@ -2,6 +2,8 @@
 
 LWW on updated_at; equal timestamps prefer the incoming (remote-on-pull / push payload).
 Never overwrite local done/failed with incoming queued/processing.
+Never overwrite local queued/processing mid-job (tag UNIQUE race).
+Tombstones are LWW vs material/client updated_at — a newer live row beats a stale delete.
 """
 
 from __future__ import annotations
@@ -301,12 +303,104 @@ def serialize_tombstone(t: SyncTombstone) -> dict[str, Any]:
 
 
 def _incoming_loses_to_done(local: Material, incoming_status: str | None) -> bool:
+    """Skip remote apply when it would clobber local progress or settled results.
+
+    Also skip while local is queued/processing: concurrent tag rewrite from sync
+    races with process_material and blows up on material_tags UNIQUE.
+    """
     local_st = (local.processing_status or "").lower()
     inc_st = (incoming_status or "").lower()
+    if local_st in _EPHEMERAL:
+        return True
     return local_st in {
         ProcessingStatus.DONE.value,
         ProcessingStatus.FAILED.value,
     } and inc_st in _EPHEMERAL
+
+
+def _tombstone_beats_live(deleted_at: datetime | None, live_updated: datetime | None) -> bool:
+    """True when a delete marker is at least as new as the live row."""
+    when = _utc(deleted_at)
+    live = _utc(live_updated)
+    if when is None:
+        return True
+    if live is None:
+        return True
+    return when >= live
+
+
+def _dedupe_live_vs_tombstones(
+    materials: list[Material],
+    clients: list[Client],
+    tombs: list[SyncTombstone],
+) -> tuple[list[Material], list[Client], list[SyncTombstone]]:
+    """Export only one outcome per entity id: newer live row OR newer tombstone."""
+    mat_by_id = {m.id: m for m in materials}
+    cli_by_id = {c.id: c for c in clients}
+    out_tombs: list[SyncTombstone] = []
+    for t in tombs:
+        et = (t.entity_type or "").lower()
+        eid = t.entity_id
+        if et == "material" and eid in mat_by_id:
+            live = mat_by_id[eid]
+            if _tombstone_beats_live(t.deleted_at, live.updated_at):
+                mat_by_id.pop(eid, None)
+                out_tombs.append(t)
+            # else: live wins — drop stale tombstone from export
+            continue
+        if et == "client" and eid in cli_by_id:
+            live = cli_by_id[eid]
+            if _tombstone_beats_live(t.deleted_at, live.updated_at):
+                cli_by_id.pop(eid, None)
+                out_tombs.append(t)
+            continue
+        out_tombs.append(t)
+    return (
+        [m for m in materials if m.id in mat_by_id],
+        [c for c in clients if c.id in cli_by_id],
+        out_tombs,
+    )
+
+
+def _resolve_batch_entity_conflicts(batch: dict[str, Any]) -> dict[str, Any]:
+    """Within one apply batch, keep newer of material/client vs tombstone per id."""
+    mats = list(batch.get("materials") or [])
+    clients = list(batch.get("clients") or [])
+    tombs = list(batch.get("tombstones") or [])
+    mat_by_id: dict[str, dict[str, Any]] = {}
+    for raw in mats:
+        mid = str(raw.get("id") or "").strip()
+        if mid:
+            mat_by_id[mid] = raw
+    cli_by_id: dict[str, dict[str, Any]] = {}
+    for raw in clients:
+        cid = str(raw.get("id") or "").strip()
+        if cid:
+            cli_by_id[cid] = raw
+    out_tombs: list[dict[str, Any]] = []
+    for raw in tombs:
+        et = str(raw.get("entity_type") or "").strip().lower()
+        eid = str(raw.get("entity_id") or "").strip()
+        when = _parse_dt(raw.get("deleted_at"))
+        if et == "material" and eid in mat_by_id:
+            live_upd = _parse_dt(mat_by_id[eid].get("updated_at"))
+            if _tombstone_beats_live(when, live_upd):
+                mat_by_id.pop(eid, None)
+                out_tombs.append(raw)
+            continue
+        if et == "client" and eid in cli_by_id:
+            live_upd = _parse_dt(cli_by_id[eid].get("updated_at"))
+            if _tombstone_beats_live(when, live_upd):
+                cli_by_id.pop(eid, None)
+                out_tombs.append(raw)
+            continue
+        out_tombs.append(raw)
+    return {
+        **batch,
+        "materials": list(mat_by_id.values()),
+        "clients": list(cli_by_id.values()),
+        "tombstones": out_tombs,
+    }
 
 
 def _should_apply(local_updated: datetime | None, incoming_updated: datetime | None, *, prefer_incoming_on_tie: bool) -> bool:
@@ -346,6 +440,7 @@ async def _set_material_tags(session: AsyncSession, material: Material, tags: li
     for link in existing:
         await session.delete(link)
     await session.flush()
+    seen_tag_ids: set[int] = set()
     for item in tags or []:
         name = str(item.get("name") or "").strip()
         if not name:
@@ -355,6 +450,9 @@ async def _set_material_tags(session: AsyncSession, material: Material, tags: li
             tag = Tag(name=name, status=str(item.get("status") or "pending"))
             session.add(tag)
             await session.flush()
+        if tag.id in seen_tag_ids:
+            continue
+        seen_tag_ids.add(tag.id)
         session.add(
             MaterialTag(
                 material_id=material.id,
@@ -421,6 +519,9 @@ async def collect_changes_since(
     clients = list((await session.execute(cli_q.limit(limit))).scalars().unique().all())
     tombs = list((await session.execute(tomb_q.limit(limit))).scalars().all())
 
+    # Per entity id export only the newer of live row vs tombstone (never both).
+    materials, clients, tombs = _dedupe_live_vs_tombstones(materials, clients, tombs)
+
     # Prefer exporting settled materials; still include others for completeness.
     mat_payload = [serialize_material(m) for m in materials]
     cli_payload = [serialize_client(c) for c in clients]
@@ -468,31 +569,44 @@ async def apply_tombstones(
         if not et or not eid:
             skipped += 1
             continue
-        await record_tombstone(session, entity_type=et, entity_id=eid, user_id=owner, deleted_at=when)
         if et == "material":
             m = (await session.execute(select(Material).where(Material.id == eid))).scalars().first()
+            if m and not _tombstone_beats_live(when, m.updated_at):
+                # Stale delete — live row is newer (recreated/edited after tombstone).
+                skipped += 1
+                continue
+            await record_tombstone(session, entity_type=et, entity_id=eid, user_id=owner, deleted_at=when)
             if m and (auth.is_admin or m.user_id == owner):
                 from app.services.delete_material import cleanup_material_files
 
                 cleanup_material_files(m)
                 await session.delete(m)
                 applied += 1
+            elif m is None:
+                applied += 1
             else:
                 skipped += 1
         elif et == "client":
             c = (await session.execute(select(Client).where(Client.id == eid))).scalars().first()
+            if c and not _tombstone_beats_live(when, c.updated_at):
+                skipped += 1
+                continue
+            await record_tombstone(session, entity_type=et, entity_id=eid, user_id=owner, deleted_at=when)
             if c and (auth.is_admin or c.user_id == owner):
                 await session.delete(c)
+                applied += 1
+            elif c is None:
                 applied += 1
             else:
                 skipped += 1
         elif et == "message":
             msg = (await session.execute(select(ClientMessage).where(ClientMessage.id == eid))).scalars().first()
+            await record_tombstone(session, entity_type=et, entity_id=eid, user_id=owner, deleted_at=when)
             if msg:
                 await session.delete(msg)
                 applied += 1
             else:
-                skipped += 1
+                applied += 1
         else:
             skipped += 1
     return {"applied": applied, "skipped": skipped}
@@ -521,6 +635,15 @@ async def apply_materials(
                 .where(Material.id == mid)
             )
         ).scalars().first()
+        # Same note body under another id (peer created a duplicate) → keep local id.
+        if local is None:
+            ch = str(raw.get("content_hash") or "").strip()
+            if ch:
+                from app.services.processing import find_duplicate
+
+                by_hash = await find_duplicate(session, ch, user_id=owner, scope_user=True)
+                if by_hash is not None:
+                    local = by_hash
         if local is not None:
             if not auth.is_admin and local.user_id not in (None, owner) and local.user_id != owner:
                 skipped += 1
@@ -539,18 +662,28 @@ async def apply_materials(
         for field in _MATERIAL_FIELDS:
             if field in {"created_at", "updated_at", "ai_opinion_at", "usefulness_updated_at", "media_purged_at"}:
                 continue
-            if field in raw:
-                setattr(target, field, raw.get(field))
+            if field not in raw:
+                continue
+            val = raw.get(field)
+            # Partial payloads must not null out local card fields.
+            if val is None and local is not None and getattr(target, field, None) is not None:
+                continue
+            setattr(target, field, val)
         target.created_at = _parse_dt(raw.get("created_at")) or target.created_at or datetime.now(timezone.utc)
         target.updated_at = incoming_updated or datetime.now(timezone.utc)
-        target.ai_opinion_at = _parse_dt(raw.get("ai_opinion_at"))
-        target.usefulness_updated_at = _parse_dt(raw.get("usefulness_updated_at"))
-        target.media_purged_at = _parse_dt(raw.get("media_purged_at"))
+        if "ai_opinion_at" in raw:
+            target.ai_opinion_at = _parse_dt(raw.get("ai_opinion_at"))
+        if "usefulness_updated_at" in raw:
+            target.usefulness_updated_at = _parse_dt(raw.get("usefulness_updated_at"))
+        if "media_purged_at" in raw:
+            target.media_purged_at = _parse_dt(raw.get("media_purged_at"))
         target.user_id = owner
         # Keep existing file_path locally; blob sync handles bytes separately.
-        target.category_id = await _ensure_category(session, raw.get("category_name"))
+        if "category_name" in raw:
+            target.category_id = await _ensure_category(session, raw.get("category_name"))
         await session.flush()
-        await _set_material_tags(session, target, raw.get("tags"))
+        if "tags" in raw:
+            await _set_material_tags(session, target, raw.get("tags"))
         applied += 1
     return {"applied": applied, "skipped": skipped}
 
@@ -633,14 +766,15 @@ async def apply_remote_batch(
     prefer_incoming_on_tie: bool = True,
     commit: bool = True,
 ) -> dict[str, Any]:
-    # Upserts first, then tombstones so deletes win when both appear in one batch.
+    # Resolve same-id material/client vs tombstone conflicts by timestamp first.
+    resolved = _resolve_batch_entity_conflicts(batch)
     mats = await apply_materials(
-        session, auth, batch.get("materials") or [], prefer_incoming_on_tie=prefer_incoming_on_tie
+        session, auth, resolved.get("materials") or [], prefer_incoming_on_tie=prefer_incoming_on_tie
     )
     clients = await apply_clients(
-        session, auth, batch.get("clients") or [], prefer_incoming_on_tie=prefer_incoming_on_tie
+        session, auth, resolved.get("clients") or [], prefer_incoming_on_tie=prefer_incoming_on_tie
     )
-    tombs = await apply_tombstones(session, auth, batch.get("tombstones") or [])
+    tombs = await apply_tombstones(session, auth, resolved.get("tombstones") or [])
     if commit:
         await session.commit()
     else:

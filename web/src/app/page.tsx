@@ -214,9 +214,16 @@ export default function HomePage() {
         setLastQuery(value);
         return;
       }
+      // Same text/URL as an existing card → open it (URL-style dedup for notes too).
+      if (res.already_exists && res.material_id) {
+        setText("");
+        router.push(`/m/${res.material_id}`);
+        return;
+      }
       if (res.intent === "batch" || (res.items && res.items.length > 1)) {
         setText("");
-        router.push(res.already_exists ? "/archive" : "/archive?status=queued");
+        // Stay on full archive — ?status=queued makes finished cards "disappear" from the list.
+        router.push("/archive");
         return;
       }
       if (res.material_id) {

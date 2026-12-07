@@ -81,7 +81,7 @@ from app.services.quotas import (
     max_upload_bytes_for_auth,
 )
 from app.services.sources import UnsupportedSourceError, classify_url
-from app.services.storage import file_sha256, save_bytes, text_sha256, url_sha256
+from app.services.storage import file_sha256, note_content_hash, save_bytes, url_sha256
 
 router = APIRouter(prefix="/api", dependencies=[Depends(require_auth)])
 
@@ -694,7 +694,7 @@ async def create_note(
         session,
         source_type="note",
         note_text=raw_text,
-        content_hash=text_sha256(raw_text),
+        content_hash=note_content_hash(raw_text, entry_kind="knowledge"),
         title=raw_text[:80],
         user_id=scope_user_id(auth),
     )

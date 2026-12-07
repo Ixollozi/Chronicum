@@ -235,6 +235,18 @@ export default function ArchivePage() {
       if (nextBusy !== null) {
         prevBusyRef.current = nextBusy;
       }
+      // If user landed on ?status=queued and the queue drained, leave the trap filter
+      // so completed cards do not vanish from the visible list.
+      if (wasBusy && !isBusy && (status === "queued" || status === "processing")) {
+        setStatus("");
+        try {
+          const url = new URL(window.location.href);
+          url.searchParams.delete("status");
+          window.history.replaceState({}, "", `${url.pathname}${url.search}${url.hash}`);
+        } catch {
+          /* ignore */
+        }
+      }
       const listHasActive = itemsRef.current.some(
         (i) => i.processing_status === "queued" || i.processing_status === "processing"
       );
@@ -256,7 +268,7 @@ export default function ArchivePage() {
       window.removeEventListener("focus", onFocus);
       document.removeEventListener("visibilitychange", onVis);
     };
-  }, [busyTotal, hasLocalActive, load, refreshBusy]);
+  }, [busyTotal, hasLocalActive, load, refreshBusy, status]);
 
   const activeItem = useMemo(
     () => items.find((i) => i.id === activeId) ?? null,
