@@ -189,6 +189,12 @@ async def create_client(
     session.add(c)
     await session.commit()
     await session.refresh(c)
+    try:
+        from app.services.sync import mark_local_change
+
+        mark_local_change("client_create")
+    except Exception:
+        pass
     return c
 
 
@@ -254,6 +260,12 @@ async def update_client(
         client.canon_facts = canon_facts.strip() or None
     client.updated_at = datetime.now(timezone.utc)
     await session.commit()
+    try:
+        from app.services.sync import mark_local_change
+
+        mark_local_change("client_update")
+    except Exception:
+        pass
     return await get_client(session, client_id)  # type: ignore[return-value]
 
 
@@ -271,6 +283,12 @@ async def delete_client(session: AsyncSession, client_id: str) -> bool:
     )
     await session.delete(client)
     await session.commit()
+    try:
+        from app.services.sync import mark_local_change
+
+        mark_local_change("client_delete")
+    except Exception:
+        pass
     return True
 
 
@@ -295,6 +313,12 @@ async def merge_clients(session: AsyncSession, from_id: str, into_id: str) -> Cl
 
     await session.execute(sa_delete(Client).where(Client.id == src.id))
     await session.commit()
+    try:
+        from app.services.sync import mark_local_change
+
+        mark_local_change("client_merge")
+    except Exception:
+        pass
     return await get_client(session, into_id)  # type: ignore[return-value]
 
 
@@ -335,6 +359,12 @@ async def append_message(
     client.updated_at = datetime.now(timezone.utc)
     await session.commit()
     await session.refresh(msg)
+    try:
+        from app.services.sync import mark_local_change
+
+        mark_local_change("client_message_append")
+    except Exception:
+        pass
     client = await get_client(session, client_id)
     assert client
     if refresh_summary:
@@ -354,6 +384,12 @@ async def update_message(session: AsyncSession, client_id: str, message_id: str,
     msg.content_hash = _hash(msg.body)
     await session.commit()
     await session.refresh(msg)
+    try:
+        from app.services.sync import mark_local_change
+
+        mark_local_change("client_message_update")
+    except Exception:
+        pass
     return msg
 
 
@@ -376,6 +412,12 @@ async def delete_message(session: AsyncSession, client_id: str, message_id: str)
     )
     await session.delete(msg)
     await session.commit()
+    try:
+        from app.services.sync import mark_local_change
+
+        mark_local_change("client_message_delete")
+    except Exception:
+        pass
     return True
 
 
@@ -619,6 +661,12 @@ async def refresh_client_summary(session: AsyncSession, client_id: str) -> Clien
     )
     await session.commit()
     await session.refresh(client)
+    try:
+        from app.services.sync import mark_local_change
+
+        mark_local_change("client_summary")
+    except Exception:
+        pass
     return client
 
 

@@ -1,119 +1,98 @@
 # Chronicum — запуск на ПК и открытие с телефона (LAN)
 
-Как поднять стек (lite) на ПК и открыть веб-кабинет с телефона в той же Wi‑Fi.  
-`<LAN-IP>` ниже — плейсхолдер; подставь свой локальный IPv4 Wi‑Fi (пример: `192.168.68.110`).
+Как поднять lite-стек на ПК (tray / `start-local.ps1`) и открыть кабинет с телефона в той же Wi‑Fi.
 
-## 1. Обычный локальный старт (только ПК)
+Порты по умолчанию **редкие**, чтобы не мешать другим агентам на `:3000` / `:8000` / `:8010`:
 
-```powershell
-cd <path-to-Chronicum>
-# Пропиши GROQ_API_KEY (и при необходимости WEB_API_TOKEN) в .env
-.\scripts\start-lite.ps1
-```
+| Сервис | Порт | Env |
+|---|---|---|
+| API | **18710** | `CHRONICUM_API_PORT` |
+| Web | **13710** | `CHRONICUM_WEB_PORT` |
 
-Скрипт выводит команды запуска на **127.0.0.1** (API `:8000`, Web `:3000`). С телефона так не откроется.
+`<LAN-IP>` — IPv4 Wi‑Fi ПК (пример: `192.168.68.106`).
 
-## 2. Доступ с телефона (та же Wi‑Fi)
+## 1. Быстрый старт (ПК + телефон)
 
-### Узнай LAN IP ПК
+1. В корневом `.env` (и зеркале `web/.env.local` для `NEXT_PUBLIC_API_URL`) задай LAN + порты — см. §2.
+2. Запуск:
+   - **Tray (рекомендуется):** `ChronicumLocal-Tray` (автозапуск при логоне) или `scripts\tray\ChronicumTray.exe`
+   - **Скрипт:** `.\scripts\start-local.ps1`
+3. ПК: `http://127.0.0.1:13710`
+4. Телефон (та же Wi‑Fi): `http://<LAN-IP>:13710`  
+   В трее: **Open phone URL** / **Copy phone URL**.
 
-На Windows: `ipconfig` → строка **IPv4-адрес** адаптера Wi‑Fi (например, `192.168.68.110`).
+Остановка: трей **Stop** / **Quit + Stop**, либо `.\scripts\stop-local.ps1`.
 
-### Настрой `.env` и `web/.env.local`
+## 2. `.env` и `web/.env.local`
 
-1. В корневом `.env` (читает backend через `backend/app/config.py`):
-
-```env
-# Смени дефолтный chronicum-dev-token на свой токен перед открытием в LAN
-WEB_API_TOKEN=<your-strong-token>
-CORS_ORIGINS=http://localhost:3000,http://127.0.0.1:3000,http://<LAN-IP>:3000
-NEXT_PUBLIC_API_URL=http://<LAN-IP>:8000
-```
-
-2. В `web/.env.local` (читает Next.js на старте dev-сервера):
+Корневой `.env` (backend + launcher):
 
 ```env
-NEXT_PUBLIC_API_URL=http://<LAN-IP>:8000
-# Оставь пустым для LAN, чтобы токен не попал в публичный JS-бандл Next.js
+CHRONICUM_API_PORT=18710
+CHRONICUM_WEB_PORT=13710
+CHRONICUM_BIND_HOST=0.0.0.0
+
+WEB_API_TOKEN=<strong-local-token>
+CORS_ORIGINS=http://localhost:13710,http://127.0.0.1:13710,http://<LAN-IP>:13710,http://<LAN-IP>.nip.io:13710
+WEB_ORIGIN=http://<LAN-IP>.nip.io:13710
+NEXT_PUBLIC_API_URL=http://<LAN-IP>.nip.io:18710
+CHRONICUM_API_URL=http://127.0.0.1:18710
+
+# Bidirectional sync with prod (Personal API Token from prod Settings → Account)
+CHRONICUM_SYNC_REMOTE_URL=https://chronicum.neosamptech.uz
+CHRONICUM_SYNC_TOKEN=chr_...
+CHRONICUM_SYNC_AUTO=true
+CHRONICUM_SYNC_DEBOUNCE_SEC=5
+CHRONICUM_SYNC_INTERVAL_SEC=900
+CHRONICUM_SYNC_DEVICE_ID=desktop-main
+```
+
+`web/.env.local` (Next читает на старте):
+
+```env
+NEXT_PUBLIC_API_URL=http://<LAN-IP>.nip.io:18710
 NEXT_PUBLIC_WEB_API_TOKEN=
 ```
 
-> Если порт `8000` занят (например, можно поднять API на `8010`), замени `8000` на `8010` везде: в `uvicorn --port`, в `NEXT_PUBLIC_API_URL` и в правиле firewall.
+`start-local.ps1` сам поднимает API/Web на `0.0.0.0`, если в URL есть не-loopback хост, либо если задан `CHRONICUM_BIND_HOST=0.0.0.0`.
 
-### Слушай все интерфейсы (`0.0.0.0`)
+Авто-синк (hybrid): локальные create/update/delete → debounce `CHRONICUM_SYNC_DEBOUNCE_SEC` (2–10с), плюс редкий safety-pull каждые `CHRONICUM_SYNC_INTERVAL_SEC` (prod→local). Трей: boot + Sync now + статус; частый timer убран.
 
-Вместо `127.0.0.1` запусти API и Web на `0.0.0.0`:
+## 3. Firewall
 
-```powershell
-# Терминал 1 — Backend API (из корня репо)
-. .\scripts\load-env.ps1
-cd backend
-..\.venv\Scripts\python.exe -m uvicorn app.main:app --host 0.0.0.0 --port 8000
-# (или --port 8010, если 8000 занят)
-```
+Inbound Allow TCP на **13710** (web) и **18710** (api):
 
 ```powershell
-# Терминал 2 — Frontend Web (из корня репо)
-cd web
-npm run dev -- -H 0.0.0.0 -p 3000
+New-NetFirewallRule -DisplayName "Chronicum LAN TCP 13710" -Direction Inbound -Protocol TCP -LocalPort 13710 -Action Allow
+New-NetFirewallRule -DisplayName "Chronicum LAN TCP 18710" -Direction Inbound -Protocol TCP -LocalPort 18710 -Action Allow
 ```
 
-### Открой порты в Windows Firewall
+## 4. Вход с телефона
 
-Добавь входящие правила (**Inbound Allow TCP**) для порта Web (**3000**) и порта API (**8000** — или **8010**, если используешь его), например в PowerShell от администратора:
+1. **Google OAuth** — `WEB_ORIGIN` и redirect URI через `nip.io` (Google не принимает сырой `192.168.x.x`). Добавь в Google Cloud Console:
+   - `http://<LAN-IP>.nip.io:13710/api/auth/google/callback`
+2. **API-токен** — открой `http://<LAN-IP>:13710`, «Войти по API-токену», вставь `chr_...` (PAT) или локальный `WEB_API_TOKEN`.  
+   `NEXT_PUBLIC_WEB_API_TOKEN` на LAN держи пустым.
 
-```powershell
-New-NetFirewallRule -DisplayName "Chronicum LAN TCP 3000" -Direction Inbound -Protocol TCP -LocalPort 3000 -Action Allow
-New-NetFirewallRule -DisplayName "Chronicum LAN TCP 8000" -Direction Inbound -Protocol TCP -LocalPort 8000 -Action Allow
-```
+## 5. Sync local ↔ prod
 
-### Вход в веб-кабинет (Google OAuth и Bearer / PAT токены)
+Нужны `CHRONICUM_SYNC_REMOTE_URL` + prod PAT (`CHRONICUM_SYNC_TOKEN`) и локальный Bearer (`WEB_API_TOKEN` / `CHRONICUM_TOKEN`). При Google OAuth на локали включи `ALLOW_ADMIN_TOKEN=true`, иначе tray/API не примут `WEB_API_TOKEN`.
 
-Chronicum поддерживает два способа авторизации (проверяются в `backend/app/api/deps.py` через `Authorization: Bearer <token>`):
+После Start: backend через ~15с catch-up, дальше event-debounce + редкий safety-pull. Трей показывает статус и **Sync now**.
 
-1. **Google OAuth + JWT-сессия (рекомендуется для основного кабинета):**
-   - Задай `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `JWT_SECRET` и `WEB_ORIGIN=http://<LAN-IP>.nip.io:3000` (Google OAuth не принимает сырые приватные IP в Redirect URI, поэтому для входа через Google с телефона используй `nip.io`-домен и добавь `http://<LAN-IP>.nip.io:8010/api/auth/google/callback` в Authorized Redirect URIs в Google Cloud Console).
-   - После входа через **Continue with Google** можно выпустить личный **Personal API Token (`chr_...`)** в **Настройки → Аккаунт** — он работает для MCP, скриптов и прямого входа по токену с любого устройства в LAN (включая сырой `<LAN-IP>`).
-2. **Вход по Bearer-токену (`chr_...` PAT или `WEB_API_TOKEN`):**
-   - Открой с телефона `http://<LAN-IP>:3000`.
-   - Если Google OAuth не настроен — сразу откроется форма входа по токену; если Google OAuth включён — нажми **«Войти по API-токену»**.
-   - Введи Personal API Token (`chr_...`) или `WEB_API_TOKEN` (при отключённом Google OAuth или `ALLOW_ADMIN_TOKEN=true`) и нажми **«Войти»** — кабинет проверит токен через API, сохранит его в `localStorage` (`chronicum_token`) и будет передавать в `Authorization: Bearer ...`. При ответе `401` сессия автоматически сбрасывается на экран входа.
+## 6. Чеклист
 
-> **Важно про безопасность:** переменные `NEXT_PUBLIC_*` вшиваются Next.js прямо в клиентский JS-бандл. Для локальной сети держи `NEXT_PUBLIC_WEB_API_TOKEN` пустым и вводи токен вручную на экране входа либо используй Google OAuth.
+1. ПК и телефон в одной Wi‑Fi (не guest / без client isolation).
+2. Стек на `0.0.0.0`, порты **18710** / **13710**.
+3. `CORS_ORIGINS` содержит точный origin с телефона; `NEXT_PUBLIC_API_URL` указывает на API.
+4. Firewall пропускает 13710 и 18710.
+5. После смены Wi‑Fi / IP обнови `<LAN-IP>` в `.env` и `web/.env.local`, перезапусти через трей.
 
-### URL с телефона
+## 7. URL
 
 | Что | URL |
 |---|---|
-| Кабинет | `http://<LAN-IP>:3000` |
-| API Health | `http://<LAN-IP>:8000/health` |
-| API Docs | `http://<LAN-IP>:8000/docs` |
-
-#### Опциональный DNS-алиас (`nip.io`)
-
-Chronicum работает напрямую по сырому LAN IP — `nip.io` не обязателен. Но если удобнее доменное имя вместо IP, можно использовать `http://<LAN-IP>.nip.io:3000`: добавь `http://<LAN-IP>.nip.io:3000` в `CORS_ORIGINS` и укажи `NEXT_PUBLIC_API_URL=http://<LAN-IP>.nip.io:8000` (или `:8010`).
-
-## 3. Чеклист
-
-1. ПК и телефон в одной Wi‑Fi (не guest-сеть и без client isolation на роутере).
-2. Backend (`:8000` или `:8010`) и Next.js (`:3000`) запущены на `0.0.0.0`.
-3. В `.env` добавлен origin телефона в `CORS_ORIGINS`, задан свой `WEB_API_TOKEN`.
-4. В `web/.env.local` указан `NEXT_PUBLIC_API_URL=http://<LAN-IP>:8000` (или `:8010`), а `NEXT_PUBLIC_WEB_API_TOKEN` пуст; после правок `next dev` перезапущен.
-5. Windows Firewall пропускает входящий TCP на порт Web (`3000`) и порт API (`8000` / `8010`).
-6. Telegram-бот запускается отдельно и требует реальный `TELEGRAM_BOT_TOKEN` (placeholder не стартует).
-7. Публичный туннель (ngrok и т.п.) для LAN не нужен.
-
-## 4. Подводные камни
-
-- **Сменился Wi‑Fi / IP** → обнови `<LAN-IP>` в `CORS_ORIGINS` (`.env`) и `NEXT_PUBLIC_API_URL` (`web/.env.local`), затем перезапусти API и `next dev`.
-- **Опечатка в токене или смена `WEB_API_TOKEN`** → форма входа проверяет токен перед сохранением, а при ответе API `401` кабинет автоматически сбрасывает токен в `localStorage` (`chronicum_token`) и возвращает на экран входа.
-- **CORS-ошибка в браузере телефона** → проверь, что точный адрес из адресной строки телефона (`http://<LAN-IP>:3000` без завершающего `/`) есть в `CORS_ORIGINS` и backend перезапущен.
-- **Только локальная сеть** → из мобильного интернета (LTE/5G) адрес `<LAN-IP>` недоступен.
-
-## Пример
-
-Если LAN IP ПК — `192.168.68.110`, а API поднят на порту `8000`:
-
-- Кабинет: `http://192.168.68.110:3000`
-- API: `http://192.168.68.110:8000/health`
-- Опционально через `nip.io`: `http://192.168.68.110.nip.io:3000`
+| Кабинет (ПК) | `http://127.0.0.1:13710` |
+| Кабинет (телефон) | `http://<LAN-IP>:13710` |
+| API health | `http://<LAN-IP>:18710/health` |
+| nip.io (OAuth) | `http://<LAN-IP>.nip.io:13710` |

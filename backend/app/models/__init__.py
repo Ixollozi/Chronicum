@@ -400,6 +400,7 @@ class SyncPeerState(Base):
     peer_id: Mapped[str] = mapped_column(String(120), primary_key=True)
     device_id: Mapped[str] = mapped_column(String(64), nullable=False, default="")
     last_pull_cursor: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    last_push_cursor: Mapped[str | None] = mapped_column(String(64), nullable=True)
     last_push_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_pull_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(

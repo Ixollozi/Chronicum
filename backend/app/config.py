@@ -116,7 +116,8 @@ class Settings(BaseSettings):
     telegram_allow_public: bool = False
     # When Google OAuth is configured, admin WEB_API_TOKEN is off unless this is true.
     allow_admin_token: bool = False
-    cors_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
+    # Defaults keep classic :3000 for tests/CI; local tray uses :13710 via .env
+    cors_origins: str = "http://localhost:3000,http://127.0.0.1:3000,http://localhost:13710,http://127.0.0.1:13710"
     web_origin: str = "http://127.0.0.1:3000"
     # Optional comma-separated extra hostnames / host:port values allowed by MCP HTTP
     # DNS-rebinding protection behind a reverse proxy (e.g. chronicum.neosamptech.uz).
@@ -129,6 +130,10 @@ class Settings(BaseSettings):
     chronicum_sync_token: str = ""
     chronicum_sync_auto: bool = True
     chronicum_sync_device_id: str = ""
+    # Safety-pull interval when idle (seconds). Local writes use debounce instead.
+    chronicum_sync_interval_sec: int = 900
+    # Debounce after local create/update/delete before running sync (seconds, clamped 2–10).
+    chronicum_sync_debounce_sec: int = 5
 
     google_client_id: str = ""
     google_client_secret: str = ""

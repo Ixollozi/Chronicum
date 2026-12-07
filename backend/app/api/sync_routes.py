@@ -63,8 +63,14 @@ async def sync_run(
     session: AsyncSession = Depends(get_session),
     auth: AuthContext = Depends(require_auth),
 ):
+    # Share lock with background auto-sync so tray + loop never overlap.
+    if sync_svc.sync_busy():
+        raise HTTPException(status_code=409, detail="sync already running")
     try:
-        return await sync_svc.run_sync(session, auth)
+        async with sync_svc.sync_lock():
+            return await sync_svc.run_sync(session, auth)
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"sync failed: {e}") from e
 

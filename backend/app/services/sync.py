@@ -6,6 +6,7 @@ Never overwrite local done/failed with incoming queued/processing.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import uuid
 from datetime import datetime, timezone
@@ -36,6 +37,65 @@ from app.services.storage import ensure_storage
 from app.services.sync_tombstones import record_tombstone
 
 log = get_logger(__name__)
+
+# Cap work per run so auto-sync stays responsive; next interval continues.
+_MAX_SYNC_PAGES = 8
+_auto_sync_lock = asyncio.Lock()
+_auto_sync_task: asyncio.Task | None = None
+_dirty = False
+_dirty_reason: str = ""
+_debounce_task: asyncio.Task | None = None
+
+
+def sync_busy() -> bool:
+    return _auto_sync_lock.locked()
+
+
+def sync_lock() -> asyncio.Lock:
+    return _auto_sync_lock
+
+
+def mark_local_change(reason: str = "") -> None:
+    """Mark local data dirty and schedule a debounced sync (hybrid event-driven).
+
+    Safe to call from request handlers / queue workers. No-op when auto-sync or
+    remote is disabled. Does not run sync inline — coalesces bursts via debounce.
+    """
+    global _dirty, _dirty_reason, _debounce_task
+    s = get_settings()
+    if not s.chronicum_sync_auto or not remote_configured():
+        return
+    _dirty = True
+    if reason:
+        _dirty_reason = reason[:80]
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    delay = int(s.chronicum_sync_debounce_sec or 5)
+    delay = max(2, min(10, delay))
+
+    if _debounce_task is not None and not _debounce_task.done():
+        _debounce_task.cancel()
+
+    async def _fire() -> None:
+        global _dirty, _dirty_reason
+        try:
+            await asyncio.sleep(delay)
+        except asyncio.CancelledError:
+            return
+        if not _dirty:
+            return
+        why = _dirty_reason or "local_change"
+        _dirty = False
+        _dirty_reason = ""
+        log.info("sync_debounce_fire", reason=why, delay_sec=delay)
+        try:
+            await run_auto_sync_once()
+        except Exception as exc:
+            log.warning("sync_debounce_failed", error=str(exc)[:300])
+
+    _debounce_task = loop.create_task(_fire(), name="chronicum-sync-debounce")
 
 _DONEISH = {
     ProcessingStatus.DONE.value,
@@ -277,7 +337,13 @@ async def _ensure_category(session: AsyncSession, name: str | None) -> int | Non
 
 
 async def _set_material_tags(session: AsyncSession, material: Material, tags: list[dict[str, Any]] | None) -> None:
-    for link in list(material.tags or []):
+    # Explicit query — never touch material.tags (lazy load breaks AsyncSession).
+    existing = list(
+        (
+            await session.execute(select(MaterialTag).where(MaterialTag.material_id == material.id))
+        ).scalars().all()
+    )
+    for link in existing:
         await session.delete(link)
     await session.flush()
     for item in tags or []:
@@ -565,6 +631,7 @@ async def apply_remote_batch(
     batch: dict[str, Any],
     *,
     prefer_incoming_on_tie: bool = True,
+    commit: bool = True,
 ) -> dict[str, Any]:
     # Upserts first, then tombstones so deletes win when both appear in one batch.
     mats = await apply_materials(
@@ -574,7 +641,10 @@ async def apply_remote_batch(
         session, auth, batch.get("clients") or [], prefer_incoming_on_tie=prefer_incoming_on_tie
     )
     tombs = await apply_tombstones(session, auth, batch.get("tombstones") or [])
-    await session.commit()
+    if commit:
+        await session.commit()
+    else:
+        await session.flush()
     return {"tombstones": tombs, "materials": mats, "clients": clients}
 
 
@@ -584,7 +654,8 @@ async def get_peer_state(session: AsyncSession, peer_id: str) -> SyncPeerState:
         return row
     row = SyncPeerState(peer_id=peer_id, device_id=device_id())
     session.add(row)
-    await session.commit()
+    # Flush only — avoid commit/expire of the request session mid-sync.
+    await session.flush()
     await session.refresh(row)
     return row
 
@@ -638,9 +709,19 @@ async def write_material_bytes(
     if not m.content_hash:
         m.content_hash = digest
     m.updated_at = datetime.now(timezone.utc)
-    await session.commit()
+    await session.flush()
     await session.refresh(m)
     return m
+
+
+def _filter_push_materials(materials: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for m in materials or []:
+        st = (m.get("processing_status") or "").lower()
+        if st in _EPHEMERAL and not (m.get("digest") or m.get("raw_text") or m.get("summary")):
+            continue
+        out.append(m)
+    return out
 
 
 async def _sync_missing_files(
@@ -674,9 +755,9 @@ async def _sync_missing_files(
                 await write_material_bytes(session, mid, auth, resp.content, filename=name)
                 downloaded += 1
             except Exception as e:
-                log.warning("sync_file_download_failed", material_id=mid, error=str(e))
+                log.warning("sync_file_download_failed", material_id=mid, error=str(e)[:200])
 
-        # Upload local files missing on remote (best-effort: remote has_file false in pull echo)
+        # Upload only files from this push window; probe remote before uploading.
         remote_has = {str(r.get("id")): bool(r.get("has_file")) for r in remote_materials}
         for raw in local_push_materials:
             mid = str(raw.get("id") or "")
@@ -685,7 +766,21 @@ async def _sync_missing_files(
             if remote_has.get(mid):
                 continue
             try:
+                probe = await client.get(f"{base}/api/sync/files/{mid}", headers=headers)
+                if probe.status_code == 200:
+                    remote_has[mid] = True
+                    continue
                 data, name = await read_material_bytes(session, mid, auth)
+                # Prod rejects oversized bodies (413). Skip rather than retry forever.
+                max_bytes = int(getattr(get_settings(), "max_request_body_mb", 10) or 10) * 1024 * 1024
+                if len(data) > max_bytes:
+                    log.warning(
+                        "sync_file_upload_skipped_too_large",
+                        material_id=mid,
+                        size=len(data),
+                        max_bytes=max_bytes,
+                    )
+                    continue
                 resp = await client.put(
                     f"{base}/api/sync/files/{mid}",
                     headers={**headers, "Content-Type": "application/octet-stream", "X-Filename": name},
@@ -693,13 +788,23 @@ async def _sync_missing_files(
                 )
                 if resp.status_code in {200, 201}:
                     uploaded += 1
+                else:
+                    log.warning(
+                        "sync_file_upload_failed",
+                        material_id=mid,
+                        error=f"HTTP {resp.status_code} {(resp.text or '')[:160]}",
+                    )
             except Exception as e:
-                log.warning("sync_file_upload_failed", material_id=mid, error=str(e))
+                log.warning("sync_file_upload_failed", material_id=mid, error=str(e)[:200])
     return {"downloaded": downloaded, "uploaded": uploaded}
 
 
 async def run_sync(session: AsyncSession, auth: AuthContext) -> dict[str, Any]:
-    """Orchestrate pull → apply → push → files against configured remote."""
+    """Orchestrate pull → apply → push → files against configured remote.
+
+    Incremental on both sides via last_pull_cursor / last_push_cursor. Each call
+    processes at most `_MAX_SYNC_PAGES` pages so auto-sync stays snappy.
+    """
     if not remote_configured():
         return {"ok": False, "error": "CHRONICUM_SYNC_REMOTE_URL / CHRONICUM_SYNC_TOKEN not set"}
 
@@ -709,14 +814,29 @@ async def run_sync(session: AsyncSession, auth: AuthContext) -> dict[str, Any]:
     headers = _remote_headers()
     pulled_materials: list[dict[str, Any]] = []
     pull_stats = {"pages": 0, "materials": 0, "clients": 0, "tombstones": 0}
-    apply_stats: dict[str, Any] = {}
+    apply_stats: dict[str, Any] = {"tombstones": {"applied": 0, "skipped": 0}, "materials": {"applied": 0, "skipped": 0}, "clients": {"applied": 0, "skipped": 0}}
+    push_agg = {"ok": True, "device_id": device_id(), "tombstones": {"applied": 0, "skipped": 0}, "materials": {"applied": 0, "skipped": 0}, "clients": {"applied": 0, "skipped": 0}, "pages": 0}
+    push_materials: list[dict[str, Any]] = []
 
-    cursor = peer.last_pull_cursor
+    pull_cursor = peer.last_pull_cursor
+    push_cursor = getattr(peer, "last_push_cursor", None)
+
+    def _merge_counts(dst: dict[str, Any], src: dict[str, Any] | None) -> None:
+        if not isinstance(src, dict):
+            return
+        for key in ("materials", "clients", "tombstones"):
+            part = src.get(key) if isinstance(src.get(key), dict) else None
+            if not part:
+                continue
+            bucket = dst.setdefault(key, {"applied": 0, "skipped": 0})
+            bucket["applied"] = int(bucket.get("applied") or 0) + int(part.get("applied") or 0)
+            bucket["skipped"] = int(bucket.get("skipped") or 0) + int(part.get("skipped") or 0)
+
     async with httpx.AsyncClient(timeout=120.0, follow_redirects=True) as client:
-        while True:
-            params = {"limit": 100}
-            if cursor:
-                params["since"] = cursor
+        while pull_stats["pages"] < _MAX_SYNC_PAGES:
+            params: dict[str, Any] = {"limit": 100}
+            if pull_cursor:
+                params["since"] = pull_cursor
             resp = await client.get(f"{base}/api/sync/pull", headers=headers, params=params)
             resp.raise_for_status()
             batch = resp.json()
@@ -725,32 +845,40 @@ async def run_sync(session: AsyncSession, auth: AuthContext) -> dict[str, Any]:
             pull_stats["clients"] += len(batch.get("clients") or [])
             pull_stats["tombstones"] += len(batch.get("tombstones") or [])
             pulled_materials.extend(batch.get("materials") or [])
-            page_stats = await apply_remote_batch(session, auth, batch, prefer_incoming_on_tie=True)
-            apply_stats = page_stats
-            cursor = batch.get("next_cursor") or cursor
-            if not batch.get("has_more"):
-                break
-            if not batch.get("next_cursor"):
+            page_stats = await apply_remote_batch(
+                session, auth, batch, prefer_incoming_on_tie=True, commit=False
+            )
+            _merge_counts(apply_stats, page_stats)
+            if batch.get("next_cursor"):
+                pull_cursor = batch.get("next_cursor")
+            if not batch.get("has_more") or not batch.get("next_cursor"):
                 break
 
-        # Push local changes (full recent window via empty since for small DBs; use peer push marker)
-        local_batch = await collect_changes_since(session, auth, since=None, limit=200)
-        # Filter ephemeral-only materials that are still queued/processing with empty digest to reduce noise
-        push_materials = []
-        for m in local_batch.get("materials") or []:
-            st = (m.get("processing_status") or "").lower()
-            if st in _EPHEMERAL and not (m.get("digest") or m.get("raw_text") or m.get("summary")):
-                continue
-            push_materials.append(m)
-        push_body = {
-            "device_id": device_id(),
-            "materials": push_materials,
-            "clients": local_batch.get("clients") or [],
-            "tombstones": local_batch.get("tombstones") or [],
-        }
-        push_resp = await client.post(f"{base}/api/sync/push", headers=headers, json=push_body)
-        push_resp.raise_for_status()
-        push_result = push_resp.json()
+        while push_agg["pages"] < _MAX_SYNC_PAGES:
+            local_batch = await collect_changes_since(session, auth, since=push_cursor, limit=100)
+            page_materials = _filter_push_materials(local_batch.get("materials") or [])
+            page_clients = local_batch.get("clients") or []
+            page_tombs = local_batch.get("tombstones") or []
+            push_agg["pages"] += 1
+            if not page_materials and not page_clients and not page_tombs:
+                if local_batch.get("next_cursor"):
+                    push_cursor = local_batch.get("next_cursor")
+                break
+            push_materials.extend(page_materials)
+            push_body = {
+                "device_id": device_id(),
+                "materials": page_materials,
+                "clients": page_clients,
+                "tombstones": page_tombs,
+            }
+            push_resp = await client.post(f"{base}/api/sync/push", headers=headers, json=push_body)
+            push_resp.raise_for_status()
+            push_result = push_resp.json()
+            _merge_counts(push_agg, push_result)
+            if local_batch.get("next_cursor"):
+                push_cursor = local_batch.get("next_cursor")
+            if not local_batch.get("has_more"):
+                break
 
     file_stats = await _sync_missing_files(
         session,
@@ -759,7 +887,14 @@ async def run_sync(session: AsyncSession, auth: AuthContext) -> dict[str, Any]:
         local_push_materials=push_materials,
     )
 
-    peer.last_pull_cursor = cursor
+    peer = (
+        await session.execute(select(SyncPeerState).where(SyncPeerState.peer_id == peer_id))
+    ).scalars().first()
+    if peer is None:
+        peer = SyncPeerState(peer_id=peer_id, device_id=device_id())
+        session.add(peer)
+    peer.last_pull_cursor = pull_cursor
+    peer.last_push_cursor = push_cursor
     peer.last_pull_at = datetime.now(timezone.utc)
     peer.last_push_at = datetime.now(timezone.utc)
     peer.device_id = device_id()
@@ -771,10 +906,72 @@ async def run_sync(session: AsyncSession, auth: AuthContext) -> dict[str, Any]:
         "peer_id": peer_id,
         "pull": pull_stats,
         "apply": apply_stats,
-        "push": push_result,
+        "push": push_agg,
         "files": file_stats,
-        "cursor": cursor,
+        "cursor": pull_cursor,
+        "push_cursor": push_cursor,
     }
+
+
+async def run_auto_sync_once() -> dict[str, Any] | None:
+    """One background sync tick (admin scope). Skips if already running or not configured."""
+    s = get_settings()
+    if not s.chronicum_sync_auto or not remote_configured():
+        return None
+    if _auto_sync_lock.locked():
+        return {"ok": False, "skipped": "busy"}
+    async with _auto_sync_lock:
+        from app.db import SessionLocal
+
+        async with SessionLocal() as session:
+            auth = AuthContext(user_id=None, is_admin=True)
+            try:
+                result = await run_sync(session, auth)
+                log.info(
+                    "auto_sync_ok",
+                    pull=result.get("pull"),
+                    push_pages=(result.get("push") or {}).get("pages"),
+                    files=result.get("files"),
+                )
+                return result
+            except Exception as exc:
+                log.warning("auto_sync_failed", error=str(exc)[:300])
+                return {"ok": False, "error": str(exc)[:300]}
+
+
+def start_auto_sync_task(settings=None) -> asyncio.Task | None:
+    """Boot catch-up + rare safety-pull. Local writes use mark_local_change debounce."""
+    global _auto_sync_task
+    cfg = settings or get_settings()
+    if not cfg.chronicum_sync_auto or not remote_configured():
+        return None
+    if _auto_sync_task is not None and not _auto_sync_task.done():
+        return _auto_sync_task
+
+    # Safety pull for prod→local when local is idle (default 15 min).
+    interval = max(300, int(cfg.chronicum_sync_interval_sec or 900))
+
+    async def _loop() -> None:
+        # Let startup finish (DB migrate, tray health) before first catch-up.
+        await asyncio.sleep(15)
+        while True:
+            try:
+                await run_auto_sync_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.warning("auto_sync_loop_error", error=str(exc)[:300])
+            await asyncio.sleep(interval)
+
+    _auto_sync_task = asyncio.create_task(_loop(), name="chronicum-auto-sync")
+    log.info(
+        "auto_sync_started",
+        mode="hybrid",
+        safety_pull_sec=interval,
+        debounce_sec=max(2, min(10, int(cfg.chronicum_sync_debounce_sec or 5))),
+        remote=_remote_base(),
+    )
+    return _auto_sync_task
 
 
 async def sync_status(session: AsyncSession) -> dict[str, Any]:
@@ -786,9 +983,15 @@ async def sync_status(session: AsyncSession) -> dict[str, Any]:
     return {
         "configured": remote_configured(),
         "auto": bool(s.chronicum_sync_auto),
+        "mode": "hybrid",
+        "interval_sec": int(s.chronicum_sync_interval_sec or 900),
+        "debounce_sec": max(2, min(10, int(s.chronicum_sync_debounce_sec or 5))),
+        "dirty": _dirty,
+        "busy": sync_busy(),
         "remote_url": peer_id or None,
         "device_id": device_id(),
         "last_pull_cursor": peer.last_pull_cursor if peer else None,
+        "last_push_cursor": getattr(peer, "last_push_cursor", None) if peer else None,
         "last_pull_at": _iso(peer.last_pull_at) if peer else None,
         "last_push_at": _iso(peer.last_push_at) if peer else None,
     }

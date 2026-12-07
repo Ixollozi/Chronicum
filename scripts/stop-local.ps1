@@ -1,13 +1,22 @@
 <#
 .SYNOPSIS
-  Headless stop for local Chronicum (API :8010 + Web :3000).
+  Headless stop for local Chronicum (API/Web ports from .env, defaults 18710/13710).
+  Also clears legacy listeners on 8010/3000 from older tray defaults.
 #>
 $ErrorActionPreference = "Continue"
 $Root = Split-Path -Parent $PSScriptRoot
 $logsDir = Join-Path $Root "logs"
 $pidFile = Join-Path $logsDir "local.pids"
-$apiPort = if ($env:CHRONICUM_API_PORT) { [int]$env:CHRONICUM_API_PORT } else { 8010 }
-$webPort = 3000
+
+$envScript = Join-Path $PSScriptRoot "load-env.ps1"
+if (Test-Path $envScript) {
+    . $envScript | Out-Null
+}
+
+$apiPort = if ($env:CHRONICUM_API_PORT) { [int]$env:CHRONICUM_API_PORT } else { 18710 }
+$webPort = if ($env:CHRONICUM_WEB_PORT) { [int]$env:CHRONICUM_WEB_PORT } else { 13710 }
+# Include legacy ports so a port migration actually frees the old stack
+$ports = @($apiPort, $webPort, 8010, 3000) | Select-Object -Unique
 
 function Get-ListeningPids([int[]]$Ports) {
     $result = New-Object System.Collections.Generic.HashSet[int]
@@ -35,7 +44,7 @@ if (Test-Path $pidFile) {
     }
 }
 
-foreach ($lpid in (Get-ListeningPids @($apiPort, $webPort))) {
+foreach ($lpid in (Get-ListeningPids $ports)) {
     [void]$toKill.Add($lpid)
     $cim = Get-CimInstance Win32_Process -Filter "ProcessId = $lpid" -ErrorAction SilentlyContinue
     if ($cim -and $cim.ParentProcessId -gt 0) {
@@ -52,7 +61,7 @@ foreach ($killPid in $toKill) {
 
 $deadline = (Get-Date).AddSeconds(6)
 while ((Get-Date) -lt $deadline) {
-    if ((Get-ListeningPids @($apiPort, $webPort)).Count -eq 0) { break }
+    if ((Get-ListeningPids $ports).Count -eq 0) { break }
     Start-Sleep -Milliseconds 150
 }
 
