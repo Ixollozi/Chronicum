@@ -76,6 +76,13 @@ Desktop.ini
 .playwright-mcp/
 playwright-report/
 test-results/
+.codegraph/
+.serena/
+tmp_*.sh
+
+# --- Local tray binary (source: scripts/tray/ChronicumTray.cs) ---
+scripts/tray/*.exe
+scripts/tray/*.log
 
 # --- Docker local overrides ---
 docker-compose.override.yml

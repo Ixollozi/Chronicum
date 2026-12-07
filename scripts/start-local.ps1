@@ -3,9 +3,19 @@
   Fast, headless local launcher for Chronicum lite (API :8010 + Web :3000).
   Stops existing Chronicum processes on ports 8010/3000, restarts them hidden
   with logs under logs/, updates logs\local.pids, and verifies HTTP 200.
+
+.PARAMETER Quick
+  Tray-oriented mode: if already healthy, exit 0 immediately; faster health polls;
+  skip LAN reachability check.
 #>
+param(
+    [switch]$Quick
+)
 $ErrorActionPreference = "Stop"
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
+if ($env:CHRONICUM_TRAY_QUICK -in @("1", "true", "TRUE", "yes", "YES")) {
+    $Quick = $true
+}
 
 $Root = Split-Path -Parent $PSScriptRoot
 Set-Location $Root
@@ -117,6 +127,31 @@ function Stop-ChronicumProcesses {
     }
 }
 
+function Test-ChronicumHealthy {
+    param([int]$ApiTimeoutSec = 1, [int]$WebTimeoutSec = 1)
+    $apiOk = $false
+    $webOk = $false
+    try {
+        $r = Invoke-WebRequest -Uri "http://127.0.0.1:$apiPort/health" -UseBasicParsing -TimeoutSec $ApiTimeoutSec -ErrorAction Stop
+        $apiOk = ([int]$r.StatusCode -eq 200)
+    } catch {}
+    try {
+        $r = Invoke-WebRequest -Uri "http://127.0.0.1:$webPort/" -UseBasicParsing -TimeoutSec $WebTimeoutSec -ErrorAction Stop
+        $webOk = ([int]$r.StatusCode -eq 200)
+    } catch {}
+    return ($apiOk -and $webOk)
+}
+
+# Fast path for tray / repeated launches: do not kill a healthy stack
+if ($Quick -and (Test-ChronicumHealthy -ApiTimeoutSec 1 -WebTimeoutSec 1)) {
+    $sw.Stop()
+    $elapsed = [math]::Round($sw.Elapsed.TotalSeconds, 2)
+    $msg = "OK (already running) in ${elapsed}s | API http://127.0.0.1:$apiPort/health | Web http://127.0.0.1:$webPort"
+    Write-LauncherLog $msg
+    Write-Output $msg
+    exit 0
+}
+
 Stop-ChronicumProcesses
 
 # Resolve system node.exe directly to avoid spawning cmd.exe / console flash
@@ -165,23 +200,26 @@ $apiUrl = "http://127.0.0.1:$apiPort/health"
 $webUrl = "http://127.0.0.1:$webPort"
 $apiStatus = 0
 $webStatus = 0
-$deadline = (Get-Date).AddSeconds(60)
+$probeTimeout = if ($Quick) { 1 } else { 3 }
+$webProbeTimeout = if ($Quick) { 2 } else { 8 }
+$deadline = (Get-Date).AddSeconds($(if ($Quick) { 45 } else { 60 }))
+$pollMs = if ($Quick) { 150 } else { 300 }
 
 while ((Get-Date) -lt $deadline) {
     if ($apiStatus -ne 200) {
         try {
-            $r = Invoke-WebRequest -Uri $apiUrl -UseBasicParsing -TimeoutSec 5 -ErrorAction Stop
+            $r = Invoke-WebRequest -Uri $apiUrl -UseBasicParsing -TimeoutSec $probeTimeout -ErrorAction Stop
             $apiStatus = [int]$r.StatusCode
         } catch {}
     }
     if ($webStatus -ne 200) {
         try {
-            $r = Invoke-WebRequest -Uri $webUrl -UseBasicParsing -TimeoutSec 20 -ErrorAction Stop
+            $r = Invoke-WebRequest -Uri $webUrl -UseBasicParsing -TimeoutSec $webProbeTimeout -ErrorAction Stop
             $webStatus = [int]$r.StatusCode
         } catch {}
     }
     if ($apiStatus -eq 200 -and $webStatus -eq 200) { break }
-    Start-Sleep -Milliseconds 300
+    Start-Sleep -Milliseconds $pollMs
 }
 
 # Persist parent + actual listener PIDs to logs\local.pids
@@ -198,7 +236,7 @@ $elapsed = [math]::Round($sw.Elapsed.TotalSeconds, 2)
 
 if ($apiStatus -eq 200 -and $webStatus -eq 200) {
     $lanNote = ""
-    if ($bindHost -eq "0.0.0.0") {
+    if (-not $Quick -and $bindHost -eq "0.0.0.0") {
         $lanApiHost = $null
         foreach ($u in @($env:GOOGLE_REDIRECT_URI, $env:NEXT_PUBLIC_API_URL)) {
             if (-not $u) { continue }
@@ -212,7 +250,7 @@ if ($apiStatus -eq 200 -and $webStatus -eq 200) {
         }
         if ($lanApiHost) {
             try {
-                $lr = Invoke-WebRequest -Uri $lanApiHost -UseBasicParsing -TimeoutSec 5 -ErrorAction Stop
+                $lr = Invoke-WebRequest -Uri $lanApiHost -UseBasicParsing -TimeoutSec 2 -ErrorAction Stop
                 $lanNote = " | LAN $lanApiHost (HTTP $([int]$lr.StatusCode))"
             } catch {
                 $lanNote = " | WARN: $lanApiHost unreachable (check LAN IP / nip.io DNS / firewall)"

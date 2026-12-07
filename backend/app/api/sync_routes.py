@@ -1,0 +1,106 @@
+"""HTTP API for bidirectional Chronicum sync."""
+
+from __future__ import annotations
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
+from pydantic import BaseModel, Field
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.deps import AuthContext, require_auth
+from app.db import get_session
+from app.services import sync as sync_svc
+
+router = APIRouter(prefix="/api/sync", tags=["sync"])
+
+
+class SyncPushBody(BaseModel):
+    device_id: str | None = None
+    materials: list[dict] = Field(default_factory=list)
+    clients: list[dict] = Field(default_factory=list)
+    tombstones: list[dict] = Field(default_factory=list)
+
+
+@router.get("/status")
+async def sync_status(
+    session: AsyncSession = Depends(get_session),
+    auth: AuthContext = Depends(require_auth),
+):
+    _ = auth
+    return await sync_svc.sync_status(session)
+
+
+@router.get("/pull")
+async def sync_pull(
+    since: str | None = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=200),
+    session: AsyncSession = Depends(get_session),
+    auth: AuthContext = Depends(require_auth),
+):
+    return await sync_svc.collect_changes_since(session, auth, since=since, limit=limit)
+
+
+@router.post("/push")
+async def sync_push(
+    body: SyncPushBody,
+    session: AsyncSession = Depends(get_session),
+    auth: AuthContext = Depends(require_auth),
+):
+    result = await sync_svc.apply_remote_batch(
+        session,
+        auth,
+        {
+            "materials": body.materials,
+            "clients": body.clients,
+            "tombstones": body.tombstones,
+        },
+        prefer_incoming_on_tie=True,
+    )
+    return {"ok": True, "device_id": body.device_id, **result}
+
+
+@router.post("/run")
+async def sync_run(
+    session: AsyncSession = Depends(get_session),
+    auth: AuthContext = Depends(require_auth),
+):
+    try:
+        return await sync_svc.run_sync(session, auth)
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"sync failed: {e}") from e
+
+
+@router.get("/files/{material_id}")
+async def sync_get_file(
+    material_id: str,
+    session: AsyncSession = Depends(get_session),
+    auth: AuthContext = Depends(require_auth),
+):
+    try:
+        data, name = await sync_svc.read_material_bytes(session, material_id, auth)
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    return Response(
+        content=data,
+        media_type="application/octet-stream",
+        headers={"X-Filename": name, "Content-Disposition": f'attachment; filename="{name}"'},
+    )
+
+
+@router.put("/files/{material_id}")
+async def sync_put_file(
+    material_id: str,
+    request: Request,
+    session: AsyncSession = Depends(get_session),
+    auth: AuthContext = Depends(require_auth),
+    x_filename: str | None = Header(default=None, alias="X-Filename"),
+):
+    data = await request.body()
+    if not data:
+        raise HTTPException(status_code=400, detail="empty body")
+    try:
+        m = await sync_svc.write_material_bytes(
+            session, material_id, auth, data, filename=x_filename
+        )
+    except Exception as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    return {"ok": True, "id": m.id, "content_hash": m.content_hash, "has_file": True}

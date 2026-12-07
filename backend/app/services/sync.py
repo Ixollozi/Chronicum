@@ -1,0 +1,794 @@
+"""Bidirectional sync between Chronicum nodes (local ↔ remote).
+
+LWW on updated_at; equal timestamps prefer the incoming (remote-on-pull / push payload).
+Never overwrite local done/failed with incoming queued/processing.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import httpx
+from sqlalchemy import or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
+
+from app.api.deps import AuthContext, scope_user_id
+from app.config import get_settings, resolve_storage_root
+from app.logging_setup import get_logger
+from app.models import (
+    Category,
+    Client,
+    ClientMessage,
+    Material,
+    MaterialTag,
+    ProcessingStatus,
+    SyncPeerState,
+    SyncTombstone,
+    Tag,
+)
+from app.services.ownership import owner_filter
+from app.services.storage import ensure_storage
+from app.services.sync_tombstones import record_tombstone
+
+log = get_logger(__name__)
+
+_DONEISH = {
+    ProcessingStatus.DONE.value,
+    ProcessingStatus.FAILED.value,
+    ProcessingStatus.PREVIEW.value,
+    ProcessingStatus.AWAITING_FULL.value,
+}
+_EPHEMERAL = {
+    ProcessingStatus.QUEUED.value,
+    ProcessingStatus.PROCESSING.value,
+}
+
+_MATERIAL_FIELDS = (
+    "title",
+    "source_type",
+    "entry_kind",
+    "source_url",
+    "content_hash",
+    "telegram_chat_id",
+    "created_at",
+    "updated_at",
+    "raw_text",
+    "summary",
+    "main_idea",
+    "digest",
+    "detailed_explanation",
+    "objective_evaluation",
+    "ai_opinion",
+    "ai_opinion_sources",
+    "ai_opinion_at",
+    "key_moments",
+    "code_blocks",
+    "key_ideas",
+    "practical_takeaways",
+    "tools",
+    "technologies",
+    "links",
+    "usefulness_score",
+    "analysis_confidence",
+    "trust_level",
+    "evidence",
+    "locked_fields",
+    "usefulness_reason",
+    "usefulness_updated_at",
+    "processing_status",
+    "processing_stage",
+    "error_message",
+    "duration_seconds",
+    "media_state",
+    "media_purged_at",
+    "usage_tokens_in",
+    "usage_tokens_out",
+    "usage_audio_seconds",
+    "usage_meta",
+)
+
+
+def _utc(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _iso(dt: datetime | None) -> str | None:
+    d = _utc(dt)
+    return d.isoformat() if d else None
+
+
+def _parse_dt(value: Any) -> datetime | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, datetime):
+        return _utc(value)
+    try:
+        raw = str(value).replace("Z", "+00:00")
+        return _utc(datetime.fromisoformat(raw))
+    except Exception:
+        return None
+
+
+def _cursor_key(dt: datetime | None, entity_id: str) -> str:
+    stamp = _iso(dt) or ""
+    return f"{stamp}|{entity_id}"
+
+
+def parse_cursor(cursor: str | None) -> tuple[datetime | None, str]:
+    raw = (cursor or "").strip()
+    if not raw:
+        return None, ""
+    if "|" not in raw:
+        return _parse_dt(raw), ""
+    left, right = raw.split("|", 1)
+    return _parse_dt(left), right.strip()
+
+
+def device_id() -> str:
+    s = get_settings()
+    if (s.chronicum_sync_device_id or "").strip():
+        return s.chronicum_sync_device_id.strip()
+    path = resolve_storage_root() / ".sync_device_id"
+    try:
+        if path.exists():
+            val = path.read_text(encoding="utf-8").strip()
+            if val:
+                return val
+    except Exception:
+        pass
+    val = uuid.uuid4().hex
+    try:
+        ensure_storage()
+        path.write_text(val, encoding="utf-8")
+    except Exception:
+        pass
+    return val
+
+
+def _has_file(material: Material) -> bool:
+    if not material.file_path:
+        return False
+    p = Path(material.file_path)
+    if not p.is_absolute():
+        p = resolve_storage_root() / p
+    try:
+        return p.is_file() and p.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def serialize_material(m: Material) -> dict[str, Any]:
+    tags = []
+    for link in m.tags or []:
+        if link.tag is None:
+            continue
+        tags.append(
+            {
+                "name": link.tag.name,
+                "status": link.tag.status,
+                "proposed": bool(link.proposed),
+            }
+        )
+    payload = {k: getattr(m, k) for k in _MATERIAL_FIELDS}
+    for key in ("created_at", "updated_at", "ai_opinion_at", "usefulness_updated_at", "media_purged_at"):
+        payload[key] = _iso(payload.get(key))
+    category_name = None
+    if m.category is not None:
+        category_name = m.category.name
+    elif m.category_id is not None:
+        category_name = None
+    return {
+        "id": m.id,
+        "user_id": m.user_id,
+        "category_name": category_name,
+        "tags": tags,
+        "has_file": _has_file(m),
+        "file_content_hash": m.content_hash if _has_file(m) else None,
+        **payload,
+    }
+
+
+def serialize_client(c: Client) -> dict[str, Any]:
+    messages = []
+    for msg in c.messages or []:
+        messages.append(
+            {
+                "id": msg.id,
+                "body": msg.body,
+                "source": msg.source,
+                "speaker": msg.speaker,
+                "speaker_name": msg.speaker_name,
+                "kind": msg.kind,
+                "event_at": _iso(msg.event_at),
+                "content_hash": msg.content_hash,
+                "created_at": _iso(msg.created_at),
+            }
+        )
+    return {
+        "id": c.id,
+        "user_id": c.user_id,
+        "display_name": c.display_name,
+        "aliases": c.aliases or [],
+        "contacts": c.contacts or {},
+        "context_line": c.context_line,
+        "canon_facts": c.canon_facts,
+        "summary": c.summary,
+        "summary_version": c.summary_version,
+        "summary_updated_at": _iso(c.summary_updated_at),
+        "summary_up_to_message_id": c.summary_up_to_message_id,
+        "created_at": _iso(c.created_at),
+        "updated_at": _iso(c.updated_at),
+        "messages": messages,
+    }
+
+
+def serialize_tombstone(t: SyncTombstone) -> dict[str, Any]:
+    return {
+        "entity_type": t.entity_type,
+        "entity_id": t.entity_id,
+        "user_id": t.user_id,
+        "deleted_at": _iso(t.deleted_at),
+    }
+
+
+def _incoming_loses_to_done(local: Material, incoming_status: str | None) -> bool:
+    local_st = (local.processing_status or "").lower()
+    inc_st = (incoming_status or "").lower()
+    return local_st in {
+        ProcessingStatus.DONE.value,
+        ProcessingStatus.FAILED.value,
+    } and inc_st in _EPHEMERAL
+
+
+def _should_apply(local_updated: datetime | None, incoming_updated: datetime | None, *, prefer_incoming_on_tie: bool) -> bool:
+    loc = _utc(local_updated)
+    inc = _utc(incoming_updated)
+    if loc is None:
+        return True
+    if inc is None:
+        return False
+    if inc > loc:
+        return True
+    if inc < loc:
+        return False
+    return prefer_incoming_on_tie
+
+
+async def _ensure_category(session: AsyncSession, name: str | None) -> int | None:
+    cleaned = (name or "").strip()
+    if not cleaned:
+        return None
+    row = (await session.execute(select(Category).where(Category.name == cleaned))).scalars().first()
+    if row:
+        return row.id
+    row = Category(name=cleaned)
+    session.add(row)
+    await session.flush()
+    return row.id
+
+
+async def _set_material_tags(session: AsyncSession, material: Material, tags: list[dict[str, Any]] | None) -> None:
+    for link in list(material.tags or []):
+        await session.delete(link)
+    await session.flush()
+    for item in tags or []:
+        name = str(item.get("name") or "").strip()
+        if not name:
+            continue
+        tag = (await session.execute(select(Tag).where(Tag.name == name))).scalars().first()
+        if not tag:
+            tag = Tag(name=name, status=str(item.get("status") or "pending"))
+            session.add(tag)
+            await session.flush()
+        session.add(
+            MaterialTag(
+                material_id=material.id,
+                tag_id=tag.id,
+                proposed=bool(item.get("proposed", False)),
+            )
+        )
+
+
+async def collect_changes_since(
+    session: AsyncSession,
+    auth: AuthContext,
+    *,
+    since: str | None = None,
+    limit: int = 100,
+) -> dict[str, Any]:
+    limit = max(1, min(int(limit or 100), 200))
+    since_dt, since_id = parse_cursor(since)
+    uid = scope_user_id(auth)
+
+    mat_q = (
+        select(Material)
+        .options(selectinload(Material.tags).selectinload(MaterialTag.tag), selectinload(Material.category))
+        .order_by(Material.updated_at.asc(), Material.id.asc())
+    )
+    cli_q = (
+        select(Client)
+        .options(selectinload(Client.messages))
+        .order_by(Client.updated_at.asc(), Client.id.asc())
+    )
+    tomb_q = select(SyncTombstone).order_by(SyncTombstone.deleted_at.asc(), SyncTombstone.entity_id.asc())
+
+    of_m = owner_filter(Material.user_id, auth)
+    of_c = owner_filter(Client.user_id, auth)
+    of_t = owner_filter(SyncTombstone.user_id, auth)
+    if of_m is not None:
+        mat_q = mat_q.where(of_m)
+    if of_c is not None:
+        cli_q = cli_q.where(of_c)
+    if of_t is not None:
+        tomb_q = tomb_q.where(or_(of_t, SyncTombstone.user_id.is_(None)))
+
+    if since_dt is not None:
+        mat_q = mat_q.where(
+            or_(
+                Material.updated_at > since_dt,
+                (Material.updated_at == since_dt) & (Material.id > since_id),
+            )
+        )
+        cli_q = cli_q.where(
+            or_(
+                Client.updated_at > since_dt,
+                (Client.updated_at == since_dt) & (Client.id > since_id),
+            )
+        )
+        tomb_q = tomb_q.where(
+            or_(
+                SyncTombstone.deleted_at > since_dt,
+                (SyncTombstone.deleted_at == since_dt) & (SyncTombstone.entity_id > since_id),
+            )
+        )
+
+    materials = list((await session.execute(mat_q.limit(limit))).scalars().unique().all())
+    clients = list((await session.execute(cli_q.limit(limit))).scalars().unique().all())
+    tombs = list((await session.execute(tomb_q.limit(limit))).scalars().all())
+
+    # Prefer exporting settled materials; still include others for completeness.
+    mat_payload = [serialize_material(m) for m in materials]
+    cli_payload = [serialize_client(c) for c in clients]
+    tomb_payload = [serialize_tombstone(t) for t in tombs]
+
+    cursors: list[tuple[datetime, str]] = []
+    for m in materials:
+        if m.updated_at:
+            cursors.append((_utc(m.updated_at), m.id))
+    for c in clients:
+        if c.updated_at:
+            cursors.append((_utc(c.updated_at), c.id))
+    for t in tombs:
+        if t.deleted_at:
+            cursors.append((_utc(t.deleted_at), t.entity_id))
+    next_cursor = None
+    if cursors:
+        cursors.sort(key=lambda x: (x[0], x[1]))
+        last_dt, last_id = cursors[-1]
+        next_cursor = _cursor_key(last_dt, last_id)
+
+    has_more = len(materials) >= limit or len(clients) >= limit or len(tombs) >= limit
+    return {
+        "materials": mat_payload,
+        "clients": cli_payload,
+        "tombstones": tomb_payload,
+        "next_cursor": next_cursor,
+        "has_more": has_more,
+        "server_time": _iso(datetime.now(timezone.utc)),
+        "user_scope": uid,
+    }
+
+
+async def apply_tombstones(
+    session: AsyncSession,
+    auth: AuthContext,
+    tombstones: list[dict[str, Any]],
+) -> dict[str, int]:
+    applied = skipped = 0
+    owner = scope_user_id(auth)
+    for raw in tombstones or []:
+        et = str(raw.get("entity_type") or "").strip().lower()
+        eid = str(raw.get("entity_id") or "").strip()
+        when = _parse_dt(raw.get("deleted_at")) or datetime.now(timezone.utc)
+        if not et or not eid:
+            skipped += 1
+            continue
+        await record_tombstone(session, entity_type=et, entity_id=eid, user_id=owner, deleted_at=when)
+        if et == "material":
+            m = (await session.execute(select(Material).where(Material.id == eid))).scalars().first()
+            if m and (auth.is_admin or m.user_id == owner):
+                from app.services.delete_material import cleanup_material_files
+
+                cleanup_material_files(m)
+                await session.delete(m)
+                applied += 1
+            else:
+                skipped += 1
+        elif et == "client":
+            c = (await session.execute(select(Client).where(Client.id == eid))).scalars().first()
+            if c and (auth.is_admin or c.user_id == owner):
+                await session.delete(c)
+                applied += 1
+            else:
+                skipped += 1
+        elif et == "message":
+            msg = (await session.execute(select(ClientMessage).where(ClientMessage.id == eid))).scalars().first()
+            if msg:
+                await session.delete(msg)
+                applied += 1
+            else:
+                skipped += 1
+        else:
+            skipped += 1
+    return {"applied": applied, "skipped": skipped}
+
+
+async def apply_materials(
+    session: AsyncSession,
+    auth: AuthContext,
+    materials: list[dict[str, Any]],
+    *,
+    prefer_incoming_on_tie: bool = True,
+) -> dict[str, int]:
+    applied = skipped = 0
+    owner = scope_user_id(auth)
+    for raw in materials or []:
+        mid = str(raw.get("id") or "").strip()
+        if not mid:
+            skipped += 1
+            continue
+        incoming_updated = _parse_dt(raw.get("updated_at"))
+        incoming_status = raw.get("processing_status")
+        local = (
+            await session.execute(
+                select(Material)
+                .options(selectinload(Material.tags).selectinload(MaterialTag.tag))
+                .where(Material.id == mid)
+            )
+        ).scalars().first()
+        if local is not None:
+            if not auth.is_admin and local.user_id not in (None, owner) and local.user_id != owner:
+                skipped += 1
+                continue
+            if _incoming_loses_to_done(local, incoming_status):
+                skipped += 1
+                continue
+            if not _should_apply(local.updated_at, incoming_updated, prefer_incoming_on_tie=prefer_incoming_on_tie):
+                skipped += 1
+                continue
+            target = local
+        else:
+            target = Material(id=mid, source_type=str(raw.get("source_type") or "note"))
+            session.add(target)
+
+        for field in _MATERIAL_FIELDS:
+            if field in {"created_at", "updated_at", "ai_opinion_at", "usefulness_updated_at", "media_purged_at"}:
+                continue
+            if field in raw:
+                setattr(target, field, raw.get(field))
+        target.created_at = _parse_dt(raw.get("created_at")) or target.created_at or datetime.now(timezone.utc)
+        target.updated_at = incoming_updated or datetime.now(timezone.utc)
+        target.ai_opinion_at = _parse_dt(raw.get("ai_opinion_at"))
+        target.usefulness_updated_at = _parse_dt(raw.get("usefulness_updated_at"))
+        target.media_purged_at = _parse_dt(raw.get("media_purged_at"))
+        target.user_id = owner
+        # Keep existing file_path locally; blob sync handles bytes separately.
+        target.category_id = await _ensure_category(session, raw.get("category_name"))
+        await session.flush()
+        await _set_material_tags(session, target, raw.get("tags"))
+        applied += 1
+    return {"applied": applied, "skipped": skipped}
+
+
+async def apply_clients(
+    session: AsyncSession,
+    auth: AuthContext,
+    clients: list[dict[str, Any]],
+    *,
+    prefer_incoming_on_tie: bool = True,
+) -> dict[str, int]:
+    applied = skipped = 0
+    owner = scope_user_id(auth)
+    for raw in clients or []:
+        cid = str(raw.get("id") or "").strip()
+        if not cid:
+            skipped += 1
+            continue
+        incoming_updated = _parse_dt(raw.get("updated_at"))
+        local = (
+            await session.execute(
+                select(Client).options(selectinload(Client.messages)).where(Client.id == cid)
+            )
+        ).scalars().first()
+        if local is not None:
+            if not auth.is_admin and local.user_id not in (None, owner) and local.user_id != owner:
+                skipped += 1
+                continue
+            if not _should_apply(local.updated_at, incoming_updated, prefer_incoming_on_tie=prefer_incoming_on_tie):
+                skipped += 1
+                continue
+            target = local
+        else:
+            target = Client(id=cid, display_name=str(raw.get("display_name") or "Unknown"))
+            session.add(target)
+
+        target.display_name = str(raw.get("display_name") or target.display_name or "Unknown")
+        target.aliases = raw.get("aliases") or []
+        target.contacts = raw.get("contacts") or {}
+        target.context_line = raw.get("context_line")
+        target.canon_facts = raw.get("canon_facts")
+        target.summary = raw.get("summary")
+        target.summary_version = int(raw.get("summary_version") or 0)
+        target.summary_updated_at = _parse_dt(raw.get("summary_updated_at"))
+        target.summary_up_to_message_id = raw.get("summary_up_to_message_id")
+        target.created_at = _parse_dt(raw.get("created_at")) or target.created_at or datetime.now(timezone.utc)
+        target.updated_at = incoming_updated or datetime.now(timezone.utc)
+        target.user_id = owner
+        await session.flush()
+
+        for msg_raw in raw.get("messages") or []:
+            mid = str(msg_raw.get("id") or "").strip()
+            if not mid:
+                continue
+            msg = (
+                await session.execute(select(ClientMessage).where(ClientMessage.id == mid))
+            ).scalars().first()
+            if msg is None:
+                msg = ClientMessage(id=mid, client_id=cid, body=str(msg_raw.get("body") or ""))
+                session.add(msg)
+            else:
+                msg.client_id = cid
+            msg.body = str(msg_raw.get("body") or "")
+            msg.source = str(msg_raw.get("source") or "web")
+            msg.speaker = str(msg_raw.get("speaker") or "unknown")
+            msg.speaker_name = msg_raw.get("speaker_name")
+            msg.kind = str(msg_raw.get("kind") or "text")
+            msg.event_at = _parse_dt(msg_raw.get("event_at"))
+            msg.content_hash = msg_raw.get("content_hash")
+            msg.created_at = _parse_dt(msg_raw.get("created_at")) or msg.created_at or datetime.now(timezone.utc)
+        applied += 1
+    return {"applied": applied, "skipped": skipped}
+
+
+async def apply_remote_batch(
+    session: AsyncSession,
+    auth: AuthContext,
+    batch: dict[str, Any],
+    *,
+    prefer_incoming_on_tie: bool = True,
+) -> dict[str, Any]:
+    # Upserts first, then tombstones so deletes win when both appear in one batch.
+    mats = await apply_materials(
+        session, auth, batch.get("materials") or [], prefer_incoming_on_tie=prefer_incoming_on_tie
+    )
+    clients = await apply_clients(
+        session, auth, batch.get("clients") or [], prefer_incoming_on_tie=prefer_incoming_on_tie
+    )
+    tombs = await apply_tombstones(session, auth, batch.get("tombstones") or [])
+    await session.commit()
+    return {"tombstones": tombs, "materials": mats, "clients": clients}
+
+
+async def get_peer_state(session: AsyncSession, peer_id: str) -> SyncPeerState:
+    row = (await session.execute(select(SyncPeerState).where(SyncPeerState.peer_id == peer_id))).scalars().first()
+    if row:
+        return row
+    row = SyncPeerState(peer_id=peer_id, device_id=device_id())
+    session.add(row)
+    await session.commit()
+    await session.refresh(row)
+    return row
+
+
+def remote_configured() -> bool:
+    s = get_settings()
+    return bool((s.chronicum_sync_remote_url or "").strip() and (s.chronicum_sync_token or "").strip())
+
+
+def _remote_base() -> str:
+    return (get_settings().chronicum_sync_remote_url or "").rstrip("/")
+
+
+def _remote_headers() -> dict[str, str]:
+    tok = (get_settings().chronicum_sync_token or "").strip()
+    return {"Authorization": f"Bearer {tok}", "Content-Type": "application/json"}
+
+
+async def read_material_bytes(session: AsyncSession, material_id: str, auth: AuthContext) -> tuple[bytes, str]:
+    m = (await session.execute(select(Material).where(Material.id == material_id))).scalars().first()
+    from app.services.ownership import ensure_material_access
+
+    ensure_material_access(m, auth)
+    if not m.file_path:
+        raise FileNotFoundError("no file")
+    p = Path(m.file_path)
+    if not p.is_absolute():
+        p = resolve_storage_root() / p
+    if not p.is_file():
+        raise FileNotFoundError(str(p))
+    return p.read_bytes(), p.name
+
+
+async def write_material_bytes(
+    session: AsyncSession,
+    material_id: str,
+    auth: AuthContext,
+    data: bytes,
+    *,
+    filename: str | None = None,
+) -> Material:
+    from app.services.ownership import ensure_material_access
+    from app.services.storage import save_bytes
+
+    m = (await session.execute(select(Material).where(Material.id == material_id))).scalars().first()
+    ensure_material_access(m, auth)
+    suffix = Path(filename or "bin").suffix or ".bin"
+    path = save_bytes(data, suffix)
+    m.file_path = path
+    digest = hashlib.sha256(data).hexdigest()
+    if not m.content_hash:
+        m.content_hash = digest
+    m.updated_at = datetime.now(timezone.utc)
+    await session.commit()
+    await session.refresh(m)
+    return m
+
+
+async def _sync_missing_files(
+    session: AsyncSession,
+    auth: AuthContext,
+    *,
+    remote_materials: list[dict[str, Any]],
+    local_push_materials: list[dict[str, Any]],
+) -> dict[str, int]:
+    downloaded = uploaded = 0
+    if not remote_configured():
+        return {"downloaded": 0, "uploaded": 0}
+    base = _remote_base()
+    headers = _remote_headers()
+    # Download files present remotely but missing locally
+    async with httpx.AsyncClient(timeout=120.0, follow_redirects=True) as client:
+        for raw in remote_materials:
+            mid = str(raw.get("id") or "")
+            if not mid or not raw.get("has_file"):
+                continue
+            local = (await session.execute(select(Material).where(Material.id == mid))).scalars().first()
+            if local is None:
+                continue
+            if _has_file(local):
+                continue
+            try:
+                resp = await client.get(f"{base}/api/sync/files/{mid}", headers=headers)
+                if resp.status_code != 200:
+                    continue
+                name = resp.headers.get("X-Filename") or f"{mid}.bin"
+                await write_material_bytes(session, mid, auth, resp.content, filename=name)
+                downloaded += 1
+            except Exception as e:
+                log.warning("sync_file_download_failed", material_id=mid, error=str(e))
+
+        # Upload local files missing on remote (best-effort: remote has_file false in pull echo)
+        remote_has = {str(r.get("id")): bool(r.get("has_file")) for r in remote_materials}
+        for raw in local_push_materials:
+            mid = str(raw.get("id") or "")
+            if not mid or not raw.get("has_file"):
+                continue
+            if remote_has.get(mid):
+                continue
+            try:
+                data, name = await read_material_bytes(session, mid, auth)
+                resp = await client.put(
+                    f"{base}/api/sync/files/{mid}",
+                    headers={**headers, "Content-Type": "application/octet-stream", "X-Filename": name},
+                    content=data,
+                )
+                if resp.status_code in {200, 201}:
+                    uploaded += 1
+            except Exception as e:
+                log.warning("sync_file_upload_failed", material_id=mid, error=str(e))
+    return {"downloaded": downloaded, "uploaded": uploaded}
+
+
+async def run_sync(session: AsyncSession, auth: AuthContext) -> dict[str, Any]:
+    """Orchestrate pull → apply → push → files against configured remote."""
+    if not remote_configured():
+        return {"ok": False, "error": "CHRONICUM_SYNC_REMOTE_URL / CHRONICUM_SYNC_TOKEN not set"}
+
+    peer_id = _remote_base()
+    peer = await get_peer_state(session, peer_id)
+    base = peer_id
+    headers = _remote_headers()
+    pulled_materials: list[dict[str, Any]] = []
+    pull_stats = {"pages": 0, "materials": 0, "clients": 0, "tombstones": 0}
+    apply_stats: dict[str, Any] = {}
+
+    cursor = peer.last_pull_cursor
+    async with httpx.AsyncClient(timeout=120.0, follow_redirects=True) as client:
+        while True:
+            params = {"limit": 100}
+            if cursor:
+                params["since"] = cursor
+            resp = await client.get(f"{base}/api/sync/pull", headers=headers, params=params)
+            resp.raise_for_status()
+            batch = resp.json()
+            pull_stats["pages"] += 1
+            pull_stats["materials"] += len(batch.get("materials") or [])
+            pull_stats["clients"] += len(batch.get("clients") or [])
+            pull_stats["tombstones"] += len(batch.get("tombstones") or [])
+            pulled_materials.extend(batch.get("materials") or [])
+            page_stats = await apply_remote_batch(session, auth, batch, prefer_incoming_on_tie=True)
+            apply_stats = page_stats
+            cursor = batch.get("next_cursor") or cursor
+            if not batch.get("has_more"):
+                break
+            if not batch.get("next_cursor"):
+                break
+
+        # Push local changes (full recent window via empty since for small DBs; use peer push marker)
+        local_batch = await collect_changes_since(session, auth, since=None, limit=200)
+        # Filter ephemeral-only materials that are still queued/processing with empty digest to reduce noise
+        push_materials = []
+        for m in local_batch.get("materials") or []:
+            st = (m.get("processing_status") or "").lower()
+            if st in _EPHEMERAL and not (m.get("digest") or m.get("raw_text") or m.get("summary")):
+                continue
+            push_materials.append(m)
+        push_body = {
+            "device_id": device_id(),
+            "materials": push_materials,
+            "clients": local_batch.get("clients") or [],
+            "tombstones": local_batch.get("tombstones") or [],
+        }
+        push_resp = await client.post(f"{base}/api/sync/push", headers=headers, json=push_body)
+        push_resp.raise_for_status()
+        push_result = push_resp.json()
+
+    file_stats = await _sync_missing_files(
+        session,
+        auth,
+        remote_materials=pulled_materials,
+        local_push_materials=push_materials,
+    )
+
+    peer.last_pull_cursor = cursor
+    peer.last_pull_at = datetime.now(timezone.utc)
+    peer.last_push_at = datetime.now(timezone.utc)
+    peer.device_id = device_id()
+    peer.updated_at = datetime.now(timezone.utc)
+    await session.commit()
+
+    return {
+        "ok": True,
+        "peer_id": peer_id,
+        "pull": pull_stats,
+        "apply": apply_stats,
+        "push": push_result,
+        "files": file_stats,
+        "cursor": cursor,
+    }
+
+
+async def sync_status(session: AsyncSession) -> dict[str, Any]:
+    s = get_settings()
+    peer_id = _remote_base() if remote_configured() else ""
+    peer = None
+    if peer_id:
+        peer = (await session.execute(select(SyncPeerState).where(SyncPeerState.peer_id == peer_id))).scalars().first()
+    return {
+        "configured": remote_configured(),
+        "auto": bool(s.chronicum_sync_auto),
+        "remote_url": peer_id or None,
+        "device_id": device_id(),
+        "last_pull_cursor": peer.last_pull_cursor if peer else None,
+        "last_pull_at": _iso(peer.last_pull_at) if peer else None,
+        "last_push_at": _iso(peer.last_push_at) if peer else None,
+    }

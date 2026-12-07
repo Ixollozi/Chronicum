@@ -377,3 +377,31 @@ class SearchFeedback(Base):
     useful: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     comment: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class SyncTombstone(Base):
+    """Hard-delete marker for bidirectional sync (materials / clients / messages)."""
+
+    __tablename__ = "sync_tombstones"
+    __table_args__ = (UniqueConstraint("entity_type", "entity_id", name="uq_sync_tombstone"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    entity_type: Mapped[str] = mapped_column(String(20), nullable=False, index=True)  # material|client|message
+    entity_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    user_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
+    deleted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
+
+
+class SyncPeerState(Base):
+    """Local cursor state for a remote sync peer."""
+
+    __tablename__ = "sync_peer_state"
+
+    peer_id: Mapped[str] = mapped_column(String(120), primary_key=True)
+    device_id: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    last_pull_cursor: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    last_push_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_pull_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )

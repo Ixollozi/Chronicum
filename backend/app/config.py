@@ -124,6 +124,12 @@ class Settings(BaseSettings):
     chronicum_api_url: str = ""
     chronicum_api_port: int | None = None
 
+    # Bidirectional sync with a remote Chronicum (local → prod typically)
+    chronicum_sync_remote_url: str = ""
+    chronicum_sync_token: str = ""
+    chronicum_sync_auto: bool = True
+    chronicum_sync_device_id: str = ""
+
     google_client_id: str = ""
     google_client_secret: str = ""
     google_redirect_uri: str = "http://127.0.0.1:3000/api/auth/google/callback"

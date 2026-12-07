@@ -261,6 +261,14 @@ async def delete_client(session: AsyncSession, client_id: str) -> bool:
     client = await get_client(session, client_id)
     if not client:
         return False
+    from app.services.sync_tombstones import record_tombstone
+
+    await record_tombstone(
+        session,
+        entity_type="client",
+        entity_id=client_id,
+        user_id=client.user_id,
+    )
     await session.delete(client)
     await session.commit()
     return True
@@ -357,6 +365,15 @@ async def delete_message(session: AsyncSession, client_id: str, message_id: str)
     ).scalars().first()
     if not msg:
         return False
+    client = await get_client(session, client_id)
+    from app.services.sync_tombstones import record_tombstone
+
+    await record_tombstone(
+        session,
+        entity_type="message",
+        entity_id=message_id,
+        user_id=client.user_id if client else None,
+    )
     await session.delete(msg)
     await session.commit()
     return True

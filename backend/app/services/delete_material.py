@@ -84,10 +84,19 @@ async def delete_material(session: AsyncSession, material_id: str) -> bool:
     ).scalars().first()
     if not m:
         return False
+    owner_id = m.user_id
     cleanup_material_files(m)
     # Explicitly clear association rows (cascade should handle, but SQLite be safe)
     for link in list(m.tags or []):
         await session.delete(link)
+    from app.services.sync_tombstones import record_tombstone
+
+    await record_tombstone(
+        session,
+        entity_type="material",
+        entity_id=material_id,
+        user_id=owner_id,
+    )
     await session.delete(m)
     await session.commit()
     try:
