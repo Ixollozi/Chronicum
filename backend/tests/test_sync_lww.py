@@ -1,0 +1,289 @@
+"""Tests for bidirectional sync LWW, tombstones, user remap, cursor pagination."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.orm import selectinload
+
+from app.db import Base
+from app.models import Client, ClientMessage, Material, ProcessingStatus, SyncTombstone, Tag
+from app.services.auth import AuthContext
+from app.services.delete_material import delete_material
+from app.services.sync import (
+    apply_remote_batch,
+    collect_changes_since,
+    parse_cursor,
+)
+
+
+def _auth(user_id: str = "user-local") -> AuthContext:
+    return AuthContext(user_id=user_id, is_admin=False)
+
+
+async def _session_factory(tmp_path: Path, name: str = "sync.db"):
+    engine = create_async_engine(f"sqlite+aiosqlite:///{(tmp_path / name).as_posix()}", future=True)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    return engine, async_sessionmaker(engine, expire_on_commit=False)
+
+
+@pytest.mark.asyncio
+async def test_lww_newer_wins_and_user_remap(tmp_path: Path):
+    engine, factory = await _session_factory(tmp_path, "lww.db")
+    async with factory() as session:
+        old = datetime.now(timezone.utc) - timedelta(hours=2)
+        new = datetime.now(timezone.utc)
+        session.add(
+            Material(
+                id="mat-1",
+                title="local old",
+                source_type="note",
+                user_id="user-local",
+                processing_status=ProcessingStatus.DONE.value,
+                digest="local-digest",
+                updated_at=old,
+                created_at=old,
+            )
+        )
+        await session.commit()
+
+        result = await apply_remote_batch(
+            session,
+            _auth("user-local"),
+            {
+                "materials": [
+                    {
+                        "id": "mat-1",
+                        "title": "remote new",
+                        "source_type": "note",
+                        "user_id": "user-remote-other",
+                        "processing_status": ProcessingStatus.DONE.value,
+                        "digest": "remote-digest",
+                        "updated_at": new.isoformat(),
+                        "created_at": old.isoformat(),
+                        "tags": [{"name": "sync-tag", "status": "approved", "proposed": False}],
+                    }
+                ]
+            },
+            prefer_incoming_on_tie=True,
+        )
+        assert result["materials"]["applied"] == 1
+        from app.models import MaterialTag
+
+        m = (
+            await session.execute(
+                select(Material)
+                .options(selectinload(Material.tags).selectinload(MaterialTag.tag))
+                .where(Material.id == "mat-1")
+            )
+        ).scalars().first()
+        assert m.title == "remote new"
+        assert m.digest == "remote-digest"
+        assert m.user_id == "user-local"  # remapped
+        assert any(link.tag and link.tag.name == "sync-tag" for link in (m.tags or []))
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_skip_overwriting_done_with_queued(tmp_path: Path):
+    engine, factory = await _session_factory(tmp_path, "done_guard.db")
+    async with factory() as session:
+        now = datetime.now(timezone.utc)
+        session.add(
+            Material(
+                id="mat-done",
+                title="done local",
+                source_type="note",
+                user_id="user-local",
+                processing_status=ProcessingStatus.DONE.value,
+                digest="keep-me",
+                updated_at=now - timedelta(minutes=1),
+                created_at=now - timedelta(hours=1),
+            )
+        )
+        await session.commit()
+        result = await apply_remote_batch(
+            session,
+            _auth(),
+            {
+                "materials": [
+                    {
+                        "id": "mat-done",
+                        "title": "queued remote",
+                        "source_type": "note",
+                        "processing_status": ProcessingStatus.QUEUED.value,
+                        "digest": None,
+                        "updated_at": (now + timedelta(minutes=5)).isoformat(),
+                    }
+                ]
+            },
+        )
+        assert result["materials"]["skipped"] == 1
+        m = (await session.execute(select(Material).where(Material.id == "mat-done"))).scalars().first()
+        assert m.title == "done local"
+        assert m.digest == "keep-me"
+        assert m.processing_status == ProcessingStatus.DONE.value
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_tombstone_deletes_and_records(tmp_path: Path):
+    engine, factory = await _session_factory(tmp_path, "tomb.db")
+    async with factory() as session:
+        now = datetime.now(timezone.utc)
+        session.add(
+            Material(
+                id="mat-del",
+                title="gone",
+                source_type="note",
+                user_id="user-local",
+                processing_status=ProcessingStatus.DONE.value,
+                updated_at=now,
+                created_at=now,
+            )
+        )
+        await session.commit()
+        ok = await delete_material(session, "mat-del")
+        assert ok is True
+        tombs = list((await session.execute(select(SyncTombstone))).scalars().all())
+        assert len(tombs) == 1
+        assert tombs[0].entity_type == "material"
+        assert tombs[0].entity_id == "mat-del"
+
+        # Recreate then apply remote tombstone
+        session.add(
+            Material(
+                id="mat-del",
+                title="resurrected",
+                source_type="note",
+                user_id="user-local",
+                processing_status=ProcessingStatus.DONE.value,
+                updated_at=now,
+                created_at=now,
+            )
+        )
+        await session.commit()
+        await apply_remote_batch(
+            session,
+            _auth(),
+            {
+                "tombstones": [
+                    {
+                        "entity_type": "material",
+                        "entity_id": "mat-del",
+                        "deleted_at": (now + timedelta(minutes=1)).isoformat(),
+                    }
+                ]
+            },
+        )
+        assert (await session.execute(select(Material).where(Material.id == "mat-del"))).scalars().first() is None
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_client_messages_sync_and_cursor(tmp_path: Path):
+    engine, factory = await _session_factory(tmp_path, "client.db")
+    async with factory() as session:
+        t0 = datetime.now(timezone.utc) - timedelta(days=1)
+        t1 = datetime.now(timezone.utc)
+        c = Client(
+            id="cli-1",
+            user_id="user-local",
+            display_name="Sam",
+            updated_at=t1,
+            created_at=t0,
+        )
+        session.add(c)
+        session.add(
+            ClientMessage(
+                id="msg-1",
+                client_id="cli-1",
+                body="hello",
+                created_at=t1,
+            )
+        )
+        session.add(
+            Material(
+                id="mat-old",
+                title="old",
+                source_type="note",
+                user_id="user-local",
+                processing_status=ProcessingStatus.DONE.value,
+                updated_at=t0,
+                created_at=t0,
+            )
+        )
+        session.add(
+            Material(
+                id="mat-new",
+                title="new",
+                source_type="note",
+                user_id="user-local",
+                processing_status=ProcessingStatus.DONE.value,
+                updated_at=t1,
+                created_at=t1,
+            )
+        )
+        await session.commit()
+
+        page = await collect_changes_since(session, _auth(), since=None, limit=10)
+        assert len(page["clients"]) == 1
+        assert page["clients"][0]["messages"][0]["body"] == "hello"
+        assert page["next_cursor"]
+        since_dt, since_id = parse_cursor(page["next_cursor"])
+        assert since_dt is not None
+
+        page2 = await collect_changes_since(session, _auth(), since=page["next_cursor"], limit=10)
+        assert page2["materials"] == []
+        assert page2["clients"] == []
+
+        # Pull only newer than t0
+        cursor = f"{t0.isoformat()}|mat-old"
+        page3 = await collect_changes_since(session, _auth(), since=cursor, limit=10)
+        ids = {m["id"] for m in page3["materials"]}
+        assert "mat-new" in ids
+        assert "mat-old" not in ids
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_stale_incoming_skipped(tmp_path: Path):
+    engine, factory = await _session_factory(tmp_path, "stale.db")
+    async with factory() as session:
+        now = datetime.now(timezone.utc)
+        session.add(
+            Material(
+                id="mat-2",
+                title="fresh local",
+                source_type="note",
+                user_id="user-local",
+                processing_status=ProcessingStatus.DONE.value,
+                updated_at=now,
+                created_at=now,
+            )
+        )
+        await session.commit()
+        result = await apply_remote_batch(
+            session,
+            _auth(),
+            {
+                "materials": [
+                    {
+                        "id": "mat-2",
+                        "title": "stale remote",
+                        "source_type": "note",
+                        "processing_status": ProcessingStatus.DONE.value,
+                        "updated_at": (now - timedelta(hours=3)).isoformat(),
+                    }
+                ]
+            },
+        )
+        assert result["materials"]["skipped"] == 1
+        m = (await session.execute(select(Material).where(Material.id == "mat-2"))).scalars().first()
+        assert m.title == "fresh local"
+    await engine.dispose()

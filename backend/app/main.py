@@ -9,6 +9,7 @@ from starlette.middleware.gzip import GZipMiddleware
 from app.api.auth_routes import router as auth_router
 from app.api.deps import AuthContext, require_auth
 from app.api.routes import router as api_router
+from app.api.sync_routes import router as sync_router
 from app.config import get_settings
 from app.logging_setup import get_logger, setup_logging
 from app.mcp_http import build_mcp_asgi, mcp_http_enabled
@@ -199,6 +200,7 @@ app.add_middleware(
 app.add_middleware(_McpPathNormalizeMiddleware)
 app.include_router(auth_router)
 app.include_router(api_router)
+app.include_router(sync_router)
 if _mcp_asgi is not None:
     app.mount("/mcp", _mcp_asgi)
 
