@@ -5,7 +5,8 @@ from __future__ import annotations
 from fastapi import HTTPException
 from sqlalchemy.sql import ColumnElement
 
-from app.api.deps import AuthContext
+from app.api.deps import AuthContext, scope_user_id
+from app.config import get_settings
 from app.models import Client, Material
 
 
@@ -18,6 +19,33 @@ def owner_filter(column: ColumnElement, auth: AuthContext):
     from sqlalchemy import false
 
     return false()
+
+
+def resolve_stamp_user_id(
+    auth: AuthContext | None,
+    *,
+    existing: str | None = None,
+    incoming: str | None = None,
+) -> str | None:
+    """Owner id to stamp on create/apply.
+
+    Non-admin: always the authenticated user.
+    Admin/auto-sync: never erase an existing owner; prefer payload user_id;
+    fall back to CHRONICUM_DEFAULT_OWNER_USER_ID / auth.user_id.
+    """
+    scoped = scope_user_id(auth)
+    if scoped:
+        return scoped
+    for candidate in (existing, incoming):
+        uid = (str(candidate).strip() if candidate is not None else "") or None
+        if uid:
+            return uid
+    default = (get_settings().chronicum_default_owner_user_id or "").strip() or None
+    if default:
+        return default
+    if auth is not None and auth.user_id:
+        return str(auth.user_id).strip() or None
+    return None
 
 
 def ensure_material_access(m: Material | None, auth: AuthContext) -> Material:

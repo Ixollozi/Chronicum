@@ -261,7 +261,7 @@ const KnowledgeAtlasCanvas = forwardRef<KnowledgeAtlasHandle, Props>(
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
     const containerRef = useRef<HTMLDivElement | null>(null);
 
-    const sizeRef = useRef({ width: 1200, height: 800, dpr: 1 });
+    const sizeRef = useRef({ width: 1200, height: 800, dpr: 1, scaleX: 1, scaleY: 1 });
     const camRef = useRef<Camera>({ x: 0, y: 0, k: 0.85 });
     const overviewScaleRef = useRef<number>(0.85);
     const animRef = useRef<AnimState | null>(null);
@@ -649,7 +649,7 @@ const KnowledgeAtlasCanvas = forwardRef<KnowledgeAtlasHandle, Props>(
       const ctx = canvas.getContext("2d");
       if (!ctx) return;
 
-      const { width, height, dpr } = sizeRef.current;
+      const { width, height, scaleX, scaleY } = sizeRef.current;
       if (width <= 0 || height <= 0) return;
 
       const {
@@ -685,7 +685,10 @@ const KnowledgeAtlasCanvas = forwardRef<KnowledgeAtlasHandle, Props>(
       }
 
       ctx.save();
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      // Exact buffer/CSS scale (not raw devicePixelRatio) — avoids soft upscale at 110%/125% zoom.
+      ctx.setTransform(scaleX, 0, 0, scaleY, 0, 0);
+      const snapX = (v: number) => Math.round(v * scaleX) / scaleX;
+      const snapY = (v: number) => Math.round(v * scaleY) / scaleY;
 
       // 1. Warm dark archive background + subtle radial spotlight
       ctx.fillStyle = BG_BASE;
@@ -1100,16 +1103,19 @@ const KnowledgeAtlasCanvas = forwardRef<KnowledgeAtlasHandle, Props>(
         alignTop?: boolean;
       }): Rect | null => {
         const fontWeight = opts.fontWeight ?? 500;
-        ctx.font = `${fontWeight} ${opts.fontSize}px var(--font-figtree), "Segoe UI", system-ui, sans-serif`;
+        // Canvas ignores CSS vars in font strings — use the real family next/font loads.
+        const fontSize = Math.max(10, Math.round(opts.fontSize));
+        ctx.font = `${fontWeight} ${fontSize}px Figtree, "Segoe UI", system-ui, sans-serif`;
         const textW = ctx.measureText(opts.text).width;
         const countW = opts.count ? ctx.measureText(opts.count).width + 8 : 0;
         const dotW = opts.dotColor ? 11 : 0;
-        const padX = opts.fontSize >= 12 ? 9 : 7;
-        const h = opts.fontSize + 9;
+        const padX = fontSize >= 12 ? 9 : 7;
+        const h = fontSize + 9;
         const w = padX * 2 + dotW + textW + countW;
 
-        const x0 = opts.cx - w / 2;
-        const y0 = opts.alignTop ? opts.cy : opts.cy - h / 2;
+        // Snap pill box to the device-pixel grid (fixes soft text on 110%/125%/150% zoom).
+        const x0 = snapX(opts.cx - w / 2);
+        const y0 = snapY(opts.alignTop ? opts.cy : opts.cy - h / 2);
         const rect: Rect = { x0, y0, x1: x0 + w, y1: y0 + h };
 
         if (!tryPlaceBox(rect, opts.force ?? false, opts.pad ?? 5)) {
@@ -1117,14 +1123,16 @@ const KnowledgeAtlasCanvas = forwardRef<KnowledgeAtlasHandle, Props>(
         }
 
         roundedRectPath(ctx, x0, y0, w, h, h / 2);
-        ctx.fillStyle = `rgba(12, 15, 14, ${opts.bgAlpha ?? 0.88})`;
+        // Near-opaque fill: translucent pills let node colors bleed into glyph AA → soft halo.
+        const bgA = Math.min(1, Math.max(0.92, opts.bgAlpha ?? 0.96));
+        ctx.fillStyle = `rgba(12, 15, 14, ${bgA})`;
         ctx.fill();
         ctx.strokeStyle = opts.borderColor;
         ctx.lineWidth = 1;
         ctx.stroke();
 
-        let cursorX = x0 + padX;
-        const midY = y0 + h / 2;
+        let cursorX = snapX(x0 + padX);
+        const midY = snapY(y0 + h / 2);
 
         if (opts.dotColor) {
           if (opts.dotShape === "diamond") {
@@ -1140,18 +1148,18 @@ const KnowledgeAtlasCanvas = forwardRef<KnowledgeAtlasHandle, Props>(
             ctx.fillStyle = opts.dotColor;
             ctx.fill();
           }
-          cursorX += dotW;
+          cursorX = snapX(cursorX + dotW);
         }
 
         ctx.textBaseline = "middle";
         ctx.textAlign = "left";
         ctx.fillStyle = opts.textColor ?? TEXT_INK;
-        ctx.fillText(opts.text, cursorX, midY + 0.5);
-        cursorX += textW;
+        ctx.fillText(opts.text, cursorX, midY);
+        cursorX = snapX(cursorX + textW);
 
         if (opts.count) {
           ctx.fillStyle = TEXT_MUTED;
-          ctx.fillText(opts.count, cursorX + 6, midY + 0.5);
+          ctx.fillText(opts.count, snapX(cursorX + 6), midY);
         }
 
         return rect;
@@ -1304,8 +1312,8 @@ const KnowledgeAtlasCanvas = forwardRef<KnowledgeAtlasHandle, Props>(
               isSel ? ACCENT_BRASS : c.color,
               isSel ? 0.85 : isHov ? 0.65 : dimmed ? 0.18 : 0.42
             ),
-            bgAlpha: dimmed ? 0.62 : 0.9,
-            fontSize: lod === 1 ? 12 : 12.5,
+            bgAlpha: dimmed ? 0.88 : 0.97,
+            fontSize: lod === 1 ? 12 : 13,
             fontWeight: 600,
             textColor: dimmed ? "rgba(238, 242, 237, 0.52)" : TEXT_INK,
             force: (isSel || isHov) && dy === 0,
@@ -1507,10 +1515,17 @@ const KnowledgeAtlasCanvas = forwardRef<KnowledgeAtlasHandle, Props>(
         const rect = container.getBoundingClientRect();
         const width = Math.max(1, Math.floor(rect.width));
         const height = Math.max(1, Math.floor(rect.height));
-        const dpr = Math.min(2, window.devicePixelRatio || 1);
-        sizeRef.current = { width, height, dpr };
-        canvas.width = Math.floor(width * dpr);
-        canvas.height = Math.floor(height * dpr);
+        // Cap at 3 so 2.5x/3x panels stay sharp; still avoid huge backing stores.
+        const dpr = Math.min(3, window.devicePixelRatio || 1);
+        // Round backing store, then derive exact scale so CSS size maps 1:1 to buffer
+        // (floor(w*dpr)/dpr ≠ w on 110%/125% zoom → browser upscales → blurry labels).
+        const bufW = Math.max(1, Math.round(width * dpr));
+        const bufH = Math.max(1, Math.round(height * dpr));
+        const scaleX = bufW / width;
+        const scaleY = bufH / height;
+        sizeRef.current = { width, height, dpr: scaleX, scaleX, scaleY };
+        canvas.width = bufW;
+        canvas.height = bufH;
         canvas.style.width = `${width}px`;
         canvas.style.height = `${height}px`;
 
@@ -1752,7 +1767,7 @@ const KnowledgeAtlasCanvas = forwardRef<KnowledgeAtlasHandle, Props>(
       >
         <canvas
           ref={canvasRef}
-          className="block h-full w-full"
+          className="block"
           style={{ cursor: "grab", touchAction: "none" }}
           onPointerDown={onPointerDown}
           onPointerMove={onPointerMove}

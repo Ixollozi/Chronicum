@@ -134,6 +134,9 @@ class Settings(BaseSettings):
     chronicum_sync_interval_sec: int = 900
     # Debounce after local create/update/delete before running sync (seconds, clamped 2–10).
     chronicum_sync_debounce_sec: int = 5
+    # Single-tenant fallback owner for admin/auto-sync creates (never leave orphans).
+    # Google archive UI only shows rows with matching user_id — null = "disappeared".
+    chronicum_default_owner_user_id: str = ""
 
     google_client_id: str = ""
     google_client_secret: str = ""

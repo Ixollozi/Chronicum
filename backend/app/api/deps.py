@@ -172,7 +172,11 @@ async def require_web_token(
 
 
 def scope_user_id(auth: AuthContext | None) -> str | None:
-    """Owner id to stamp on creates; None for admin (orphan / shared)."""
+    """Owner id for non-admin creates/filters. Admin returns None (see-all).
+
+    Do NOT use this alone to stamp rows under admin/auto-sync — that creates
+    orphans invisible in Google UI. Use resolve_stamp_user_id / default owner.
+    """
     if not isinstance(auth, AuthContext) or auth.is_admin:
         return None
     return auth.user_id

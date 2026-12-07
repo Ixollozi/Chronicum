@@ -1,123 +1,199 @@
 # Chronicum
 
-Персональная база знаний: **Telegram + веб-кабинет** → очередь → пайплайны → AI-карточка → поиск с русской морфологией и NL-ответами.
+[![CI](https://github.com/Ixollozi/Chronicum/actions/workflows/ci.yml/badge.svg)](https://github.com/Ixollozi/Chronicum/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Python 3.12+](https://img.shields.io/badge/python-3.12+-blue.svg)](backend/requirements.txt)
+[![Next.js](https://img.shields.io/badge/Next.js-15-black.svg)](web/package.json)
 
-Стек: FastAPI + Next.js + SQLite (Lite) / PostgreSQL + Redis/ARQ (Full) + Groq / Gemini.  
-Post-MVP: [ROADMAP_POST_MVP.md](ROADMAP_POST_MVP.md). Лимиты AI: [GROQ_LIMITS_PREFLIGHT.md](GROQ_LIMITS_PREFLIGHT.md).
+**Personal AI knowledge base that turns messy links, videos, and notes into searchable cards — and exposes them to coding agents over MCP.**
 
-## Интерфейсы
+Ingest → process → structure → ask. Built as a real daily driver (web + Telegram + Cursor/Claude), not a tutorial clone.
 
-| Канал | Роль |
+<p align="center">
+  <img src="docs/assets/readme-home.png" alt="Chronicum home — ask the knowledge base" width="900" />
+</p>
+
+<p align="center">
+  <img src="docs/assets/readme-archive.png" alt="Archive with filters and hybrid search" width="440" />
+  &nbsp;
+  <img src="docs/assets/readme-graph.png" alt="Knowledge map / cluster graph" width="440" />
+</p>
+
+---
+
+## Why this repo exists
+
+Most “second brains” stop at markdown folders. Chronicum is an **end-to-end product loop**:
+
+1. Drop a URL, Reel, PDF, voice note, or paste a batch of links  
+2. Pipelines fetch media, captions/Whisper, OCR, and LLM structuring  
+3. You get a **card** (digest, takeaways, tools, verified links, trust level)  
+4. Ask in natural language — or let **Cursor / Claude** query the same base via **MCP**  
+5. Optional **local ↔ production sync** so a strong PC processes media while a small VPS stays online  
+
+If you are scanning this as a hiring manager: this is a full-stack AI systems project with auth, quotas, media pipelines, search, a knowledge graph UI, and agent tooling.
+
+---
+
+## Highlights (skills demonstrated)
+
+| Area | What shipped |
 |---|---|
-| **Веб** http://127.0.0.1:3000 | Каталог, карточка, загрузка, NL-поиск, граф, модерация тегов, пул ключей |
-| **Telegram-бот** | Быстрый intake ссылок, файлов, голосовых и заметок |
-| **MCP** [mcp/README.md](mcp/README.md) | Cursor / Claude / VS Code / HTTP — нейронки ходят в базу, а не в папки проекта |
+| **Backend** | FastAPI, async SQLAlchemy, Lite (SQLite in-process queue) + Full (Postgres/Redis/ARQ) |
+| **Frontend** | Next.js App Router, TypeScript, dark product UI, PWA, knowledge map canvas |
+| **AI / media** | Groq + Gemini key pool, Whisper chunking, YouTube captions-first, scene OCR atlas |
+| **Search** | Hybrid lexical + semantic embeddings, Russian morphology, NL answers with sources |
+| **Agents** | HTTP + stdio **MCP** (`search`, `get_material`, clients, taxonomy, add_url/note) |
+| **Auth** | Google OAuth, JWT sessions, Personal API Tokens (`chr_…`), per-user isolation |
+| **Ops** | Windows tray launcher, LAN/phone access, bidirectional LWW sync, backups, CI |
 
-## Запуск без Docker — LITE (рекомендуется)
+---
 
-SQLite + очередь в процессе API с авто-восстановлением незавершённых задач (`queued`/`processing`) после перезапуска. Не нужны Postgres/Redis/Docker.
+## Architecture
 
-### Windows (PowerShell)
+```mermaid
+flowchart LR
+  subgraph intake [Intake]
+    Web[Web composer]
+    TG[Telegram bot]
+    MCP[MCP / Cursor]
+  end
+  subgraph api [API FastAPI]
+    Q[Queue Lite or ARQ]
+    P[Pipelines media LLM]
+    S[(SQLite or Postgres)]
+  end
+  subgraph out [Outputs]
+    Cards[Structured cards]
+    Search[Hybrid search]
+    Graph[Knowledge map]
+    Agents[MCP tools]
+  end
+  Web --> Q
+  TG --> Q
+  MCP --> api
+  Q --> P --> S
+  S --> Cards
+  S --> Search
+  S --> Graph
+  S --> Agents
+```
+
+**Default local ports** (rare on purpose, so they do not collide with other projects):
+
+| Service | Port | Env |
+|---|---|---|
+| API + `/mcp` | **18710** | `CHRONICUM_API_PORT` |
+| Web | **13710** | `CHRONICUM_WEB_PORT` |
+
+---
+
+## Quick start (Lite — recommended)
+
+SQLite + in-process durable queue. No Docker / Postgres / Redis required.
+
+### Windows
 
 ```powershell
 cp .env.example .env
-# пропиши GROQ_API_KEY (и при желании GOOGLE_AI_API_KEY) в .env
-.\scripts\start-lite.ps1
+# set GROQ_API_KEY (and optionally GOOGLE_AI_API_KEY)
+.\scripts\start-local.ps1
 ```
 
-Откроется http://127.0.0.1:3000. Вход:
-- **Continue with Google** (когда заданы `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` и `JWT_SECRET` в `.env`). Для MCP после логина создай **Personal API Token** (`chr_...`) в **Настройки → Аккаунт**.
-- Либо по Bearer-токену (**Personal API Token** `chr_...`, или локальный `WEB_API_TOKEN` при отключённом Google OAuth / `ALLOW_ADMIN_TOKEN=true`).
+Open http://127.0.0.1:13710  
+
+Or use the system tray app: `scripts\tray\ChronicumTray.exe` (Start / Sync / phone URL).
 
 ### Linux / macOS
 
 ```bash
 cp .env.example .env
-# пропиши GROQ_API_KEY (и при желании GOOGLE_AI_API_KEY) в .env
+# set GROQ_API_KEY
 
-# Backend API (+ встроенный HTTP MCP на /mcp)
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r backend/requirements.txt
-PYTHONPATH=backend uvicorn app.main:app --host 127.0.0.1 --port 8000
+PYTHONPATH=backend uvicorn app.main:app --host 127.0.0.1 --port 18710
 
-# В отдельном терминале — Frontend
-cd web && npm install && npm run dev
+cd web && npm install && npm run dev -- -p 13710
 ```
 
-Откроется http://127.0.0.1:3000 (токен по умолчанию `chronicum-dev-token` — обязательно смени `WEB_API_TOKEN` и `NEXT_PUBLIC_WEB_API_TOKEN`, если открываешь доступ вне `localhost`).
+Sign-in: **Google OAuth**, or a **Personal API Token** from Settings → Account.  
+For MCP, OAuth inside the IDE is not available — create a `chr_…` token and put it in the MCP Bearer header.
 
-Full-режим (Postgres + Redis + ARQ): `.\scripts\setup-local.ps1` + `.\scripts\start-local.ps1` (или `CHRONICUM_LITE=false` с `DATABASE_URL` на PostgreSQL и запущенным `arq app.workers.settings.WorkerSettings`).
+Full mode (Postgres + Redis + ARQ): see `.env.example` and `docker compose up --build -d`.
 
-## С телефона (та же Wi‑Fi)
+Phone on the same Wi‑Fi: [docs/LOCAL_LAN_PHONE.md](docs/LOCAL_LAN_PHONE.md).
 
-Слушай `0.0.0.0` (API `:8000` или `:8010`, Next `:3000`), открой Windows Firewall TCP **3000** / **8000** (или **8010**).  
-Укажи `NEXT_PUBLIC_API_URL=http://<LAN-IP>:8000` в `web/.env.local`, добавь `http://<LAN-IP>:3000` в `CORS_ORIGINS` (`.env`) и войди по `WEB_API_TOKEN` (Bearer).  
-Подробно: [docs/LOCAL_LAN_PHONE.md](docs/LOCAL_LAN_PHONE.md).
+---
 
-## Запуск через Docker (опционально)
+## Product surfaces
 
-В `.env` укажи docker-hostnames (`@postgres`, `@redis`, `STORAGE_PATH=/data/files`), затем:
-
-```bash
-docker compose up --build -d
-```
-
-## Веб-страницы
-
-- `/` — спросить базу / сохранить ссылку, задачу, правило, пакет ссылок или заметку; оценка качества ответа («Полезно / Мимо»)
-- `/archive` — каталог с расширенными фильтрами (статус, категория, источник, тип записи, минимальный score, тег, сортировка) и гибридным поиском
-- `/graph` — сеть материалов, тегов, клиентов и категорий + прямые связи между материалами (по смыслу и общим инструментам/ссылкам)
-- `/clients` — карточки клиентов, история переписки, быстрая вставка тредов (paste preview/commit) и контекст-паки для MCP
-- `/m/[id]` — карточка материала (выжимка, объяснение, оценка, доказательства/grounding, ключевые моменты, код, ссылки, озвучка)
-- `/settings` — **аккаунт (Google OAuth + Personal API Tokens `chr_...`)**, режимы разбора, **cookies для Instagram / TikTok / YouTube**, личный контекст, пул API-ключей (Groq + Gemini), **модерация предложенных тегов**, подключение MCP к IDE
-- **PWA** — веб-кабинет включает `site.webmanifest` и service worker (`/sw.js`) для установки на рабочий стол/телефон и оффлайн-оболочки
-
-## Bot commands
-
-| Команда | Действие |
+| Surface | Role |
 |---|---|
-| ссылка / файл / voice / текст | В очередь |
-| вопрос | NL-поиск (гибридный lexical + semantic, пул ключей Groq → Gemini) |
-| `/retry <id>` | Повтор обработки |
-| `/process_full <id>` | Полный разбор длинного видео |
-| `/score <id> <1-10>` | Ручная оценка полезности |
-| `/pending_tags` / `/approve_tag` | Модерация новых тегов (также доступно в Веб → Настройки → Теги) |
+| **Web** `/` `/archive` `/graph` `/clients` `/m/[id]` `/settings` | Ask, ingest, browse, map, client memory, API keys, tags |
+| **Telegram** | Fast intake of links, files, voice, notes |
+| **MCP** [mcp/README.md](mcp/README.md) | Agents search/teach from the base instead of repo folders |
+| **Tray** | Headless Start/Stop/Sync + copy phone URL |
 
-## Видео, субтитры и Whisper
+---
 
-- **YouTube captions first-pass (`YOUTUBE_PREFER_CAPTIONS=true`):** для YouTube сначала забираются ручные или автоматические субтитры без скачивания видео и без расхода квоты Whisper. Если субтитров нет или они слишком короткие — автоматически включается fallback на скачивание + Whisper.
-- **Чанкинг длинного аудио (`WHISPER_MAX_FILE_MB=20`, `WHISPER_CHUNK_SECONDS=600`):** аудио тяжелее 20 МБ автоматически режется через `ffmpeg` на части с учётом лимита Groq (25 МБ).
-- **Screen Atlas (`ATLAS_SCENE_DETECT=true`, `OCR_CONCURRENCY=3`):** совмещает равномерную сетку с детекцией смен сцен через `ffmpeg` (`gt(scene, T)`) и параллельным OCR-скорингом без двойного прогона Tesseract.
-- **Режим превью:** по умолчанию обрабатывается **ролик целиком** (Настройки → Режимы → «Видео целиком»). Если выключить тоггл, длинные видео (> `VIDEO_PREVIEW_THRESHOLD_MIN`, по умолчанию 10 мин) сначала разбираются в preview-режиме (~`VIDEO_PREVIEW_FRACTION`, 20%) с авто-апгрейдом при высокой оценке или по кнопке `/process_full`.
-- **Instagram / TikTok cookies:** при rate-limit загрузи Netscape `cookies.txt` прямо в **Настройки → Режимы → Cookies** (сохраняется локально с правами `0600`) либо задай `MEDIA_COOKIES_FILE` / `MEDIA_COOKIES_FROM_BROWSER=chrome`.
+## Repository layout
 
-## Модерация тегов
-
-Новые теги, предложенные ИИ при разборе материала, создаются в статусе `pending` (в карточке помечаются знаком `?`) и не засоряют словарь автоматически. Одобрить или отклонить их можно в **Настройки → Теги** или через `/pending_tags` в Telegram.
-
-## Ключевые переменные `.env`
-
-См. полный список с комментариями в [`.env.example`](.env.example). Основные группы:
-
-- AI, поиск и транскрибация: `GROQ_API_KEY`, `GOOGLE_AI_API_KEY`, `GROQ_LLM_MODEL`, `GROQ_WHISPER_MODEL`, `WHISPER_LANGUAGE`, `WHISPER_MAX_FILE_MB`, `WHISPER_CHUNK_SECONDS`, `YOUTUBE_PREFER_CAPTIONS`, `EMBEDDING_PROVIDER`, `GOOGLE_EMBEDDING_MODEL`.
-- Медиа и OCR: `MEDIA_COOKIES_FILE`, `MEDIA_COOKIES_FROM_BROWSER`, `TESSERACT_CMD`, `VIDEO_CONCURRENCY`, `ATLAS_SCENE_DETECT`, `ATLAS_SCENE_THRESHOLD`, `OCR_CONCURRENCY`.
-- Безопасность и авторизация: `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI`, `JWT_SECRET`, `JWT_TTL_DAYS`, `WEB_ORIGIN`, `ALLOW_ADMIN_TOKEN`, `WEB_API_TOKEN`, `SECRETS_ENCRYPTION_KEY`, `ALLOW_QUERY_TOKEN`, `TELEGRAM_ALLOW_PUBLIC`, `CORS_ORIGINS`, `ALLOW_PLACEHOLDER_SECRETS=false` для не-dev окружений.
-- MCP stdio-клиент: `CHRONICUM_API_URL`, `CHRONICUM_TOKEN`.
-
-Ротация утёкших или просто старых API-ключей (Google / Groq): [`docs/KEY_ROTATION.md`](docs/KEY_ROTATION.md).
-
-## Backup
-
-Lite (SQLite):
-
-```powershell
-.\scripts\backup-lite.ps1
+```
+backend/     FastAPI app, pipelines, sync, tests
+web/         Next.js cabinet
+mcp/         MCP package (stdio + installable)
+scripts/     start-local, tray, backup, deploy helpers
+docs/        LAN phone guide, key rotation, README screenshots
 ```
 
-Postgres / Docker:
+---
+
+## Configuration
+
+All keys live in [`.env.example`](.env.example). Never commit real `.env` files.
+
+Groups worth knowing:
+
+- **AI**: `GROQ_API_KEY`, `GOOGLE_AI_API_KEY`, Whisper / captions / embeddings  
+- **Auth**: `GOOGLE_CLIENT_*`, `JWT_SECRET`, `WEB_API_TOKEN`, `ALLOW_ADMIN_TOKEN`  
+- **Sync**: `CHRONICUM_SYNC_REMOTE_URL`, `CHRONICUM_SYNC_TOKEN`  
+- **MCP**: `CHRONICUM_API_URL`, `CHRONICUM_TOKEN`
+
+Key rotation notes: [docs/KEY_ROTATION.md](docs/KEY_ROTATION.md).
+
+---
+
+## Tests & quality
 
 ```bash
-./scripts/backup_pg.sh
+# Backend
+cd backend && PYTHONPATH=. pytest -q
+
+# Frontend
+cd web && npm run lint && npx tsc --noEmit && npm run build
 ```
 
-Для локального Postgres без Docker выставь `DATABASE_URL` — скрипт уйдёт в `pg_dump`.
+CI runs backend pytest + frontend lint/typecheck on every push to `main`  
+→ [.github/workflows/ci.yml](.github/workflows/ci.yml).
+
+---
+
+## Roadmap & deeper docs
+
+- [ROADMAP_POST_MVP.md](ROADMAP_POST_MVP.md) — post-MVP direction  
+- [SYSTEM_AUDIT.md](SYSTEM_AUDIT.md) — product/system audit trail  
+- [CONTRIBUTING.md](CONTRIBUTING.md) — local contribution checklist  
+- [.github/ABOUT.md](.github/ABOUT.md) — suggested GitHub description & topics  
+
+---
+
+## Author
+
+Built by **[@Ixollozi](https://github.com/Ixollozi)** as a production personal knowledge system and a public full-stack AI portfolio piece.
+
+If this is useful for your hiring pipeline or you want to fork it for your own second brain — stars and issues are welcome.
+
+## License
+
+[MIT](LICENSE) © 2026 Ixollozi

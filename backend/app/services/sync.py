@@ -34,7 +34,7 @@ from app.models import (
     SyncTombstone,
     Tag,
 )
-from app.services.ownership import owner_filter
+from app.services.ownership import owner_filter, resolve_stamp_user_id
 from app.services.storage import ensure_storage
 from app.services.sync_tombstones import record_tombstone
 
@@ -636,12 +636,18 @@ async def apply_materials(
             )
         ).scalars().first()
         # Same note body under another id (peer created a duplicate) → keep local id.
+        incoming_uid = str(raw.get("user_id") or "").strip() or None
         if local is None:
             ch = str(raw.get("content_hash") or "").strip()
             if ch:
                 from app.services.processing import find_duplicate
 
-                by_hash = await find_duplicate(session, ch, user_id=owner, scope_user=True)
+                # Admin sync must not scope to NULL-only (that only finds orphans).
+                dup_uid = owner or incoming_uid
+                if dup_uid:
+                    by_hash = await find_duplicate(session, ch, user_id=dup_uid, scope_user=True)
+                else:
+                    by_hash = await find_duplicate(session, ch, user_id=None, scope_user=False)
                 if by_hash is not None:
                     local = by_hash
         if local is not None:
@@ -659,8 +665,9 @@ async def apply_materials(
             target = Material(id=mid, source_type=str(raw.get("source_type") or "note"))
             session.add(target)
 
+        existing_uid = getattr(local, "user_id", None) if local is not None else getattr(target, "user_id", None)
         for field in _MATERIAL_FIELDS:
-            if field in {"created_at", "updated_at", "ai_opinion_at", "usefulness_updated_at", "media_purged_at"}:
+            if field in {"created_at", "updated_at", "ai_opinion_at", "usefulness_updated_at", "media_purged_at", "user_id"}:
                 continue
             if field not in raw:
                 continue
@@ -677,7 +684,8 @@ async def apply_materials(
             target.usefulness_updated_at = _parse_dt(raw.get("usefulness_updated_at"))
         if "media_purged_at" in raw:
             target.media_purged_at = _parse_dt(raw.get("media_purged_at"))
-        target.user_id = owner
+        # Never wipe ownership under admin/auto-sync (null = invisible in Google archive).
+        target.user_id = resolve_stamp_user_id(auth, existing=existing_uid, incoming=incoming_uid)
         # Keep existing file_path locally; blob sync handles bytes separately.
         if "category_name" in raw:
             target.category_id = await _ensure_category(session, raw.get("category_name"))
@@ -731,7 +739,9 @@ async def apply_clients(
         target.summary_up_to_message_id = raw.get("summary_up_to_message_id")
         target.created_at = _parse_dt(raw.get("created_at")) or target.created_at or datetime.now(timezone.utc)
         target.updated_at = incoming_updated or datetime.now(timezone.utc)
-        target.user_id = owner
+        existing_uid = getattr(local, "user_id", None) if local is not None else getattr(target, "user_id", None)
+        incoming_uid = str(raw.get("user_id") or "").strip() or None
+        target.user_id = resolve_stamp_user_id(auth, existing=existing_uid, incoming=incoming_uid)
         await session.flush()
 
         for msg_raw in raw.get("messages") or []:
@@ -1058,7 +1068,9 @@ async def run_auto_sync_once() -> dict[str, Any] | None:
         from app.db import SessionLocal
 
         async with SessionLocal() as session:
-            auth = AuthContext(user_id=None, is_admin=True)
+            default_owner = (s.chronicum_default_owner_user_id or "").strip() or None
+            # Admin sees all; attached user_id is stamp fallback only (never wipe owners).
+            auth = AuthContext(user_id=default_owner, is_admin=True)
             try:
                 result = await run_sync(session, auth)
                 log.info(

@@ -86,3 +86,6 @@ scripts/tray/*.log
 
 # --- Docker local overrides ---
 docker-compose.override.yml
+
+
+docs/INSTAGRAM_LINKS.md
