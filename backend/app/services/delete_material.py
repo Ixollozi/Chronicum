@@ -105,6 +105,12 @@ async def delete_material(session: AsyncSession, material_id: str) -> bool:
         invalidate_graph_cache()
     except Exception:
         pass
+    try:
+        from app.services.sync import mark_local_change
+
+        mark_local_change("material_delete")
+    except Exception:
+        pass
     log.info("material_deleted", material_id=material_id)
     return True
 

@@ -42,6 +42,7 @@ async def lifespan(_app: FastAPI):
             note="Local loopback/LAN requests can auto-sign in as owner via /api/auth/dev-login",
         )
     backup_task = None
+    sync_task = None
     sqlite_lock = None
     if current.is_lite:
         from app.db import init_lite_db
@@ -73,6 +74,12 @@ async def lifespan(_app: FastAPI):
         from app.services.groq_health import probe_groq_llm
 
         await probe_groq_llm(current)
+    try:
+        from app.services.sync import start_auto_sync_task
+
+        sync_task = start_auto_sync_task(current)
+    except Exception as e:  # noqa: BLE001 — sync must not block startup
+        log.warning("auto_sync_start_failed", error=str(e)[:300])
     manager = getattr(_mcp_server, "session_manager", None) if _mcp_server is not None else None
     try:
         if manager is not None:
@@ -82,9 +89,13 @@ async def lifespan(_app: FastAPI):
             yield
     finally:
         try:
-            if backup_task is not None:
-                backup_task.cancel()
-                await asyncio.gather(backup_task, return_exceptions=True)
+            for task in (sync_task, backup_task):
+                if task is not None:
+                    task.cancel()
+            await asyncio.gather(
+                *(t for t in (sync_task, backup_task) if t is not None),
+                return_exceptions=True,
+            )
         finally:
             try:
                 if current.is_lite:

@@ -41,8 +41,9 @@ static class Program {
 }
 
 sealed class TrayApp : ApplicationContext {
-  const string ApiHealth = "http://127.0.0.1:8010/health";
-  const string WebUrl = "http://127.0.0.1:3000/";
+  // Defaults match start-local.ps1 rare ports (override via .env)
+  int apiPort = 18710;
+  int webPort = 13710;
 
   readonly NotifyIcon tray;
   readonly Icon iconOn;
@@ -61,13 +62,21 @@ sealed class TrayApp : ApplicationContext {
   bool lastOn;
   string lastSyncText = "Sync: —";
   string statusDetail = "";
+  DateTime lastAutoSyncUtc = DateTime.MinValue;
+
+  string ApiHealth { get { return "http://127.0.0.1:" + apiPort + "/health"; } }
+  string WebUrl { get { return "http://127.0.0.1:" + webPort + "/"; } }
+  string SyncRunUrl { get { return "http://127.0.0.1:" + apiPort + "/api/sync/run"; } }
+  string SyncStatusUrl { get { return "http://127.0.0.1:" + apiPort + "/api/sync/status"; } }
 
   public TrayApp() {
     trayDir = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
     root = Path.GetFullPath(Path.Combine(trayDir, "..", ".."));
     startPs1 = Path.Combine(root, "scripts", "start-local.ps1");
     stopPs1 = Path.Combine(root, "scripts", "stop-local.ps1");
-    Log("boot root=" + root);
+    LoadEnvCache();
+    RefreshPortsFromEnv();
+    Log("boot root=" + root + " api=" + apiPort + " web=" + webPort);
 
     // Instant tray: drawn icons, no PNG decode on UI thread
     iconOn = DrawIcon(true);
@@ -93,8 +102,14 @@ sealed class TrayApp : ApplicationContext {
     tray.MouseClick += (s, e) => { if (e.Button == MouseButtons.Left) ShowPanel(); };
 
     pollTimer = new System.Windows.Forms.Timer { Interval = 2500 };
-    pollTimer.Tick += (s, e) => RefreshTrayState(forceProbe: true);
+    pollTimer.Tick += (s, e) => {
+      RefreshTrayState(forceProbe: true);
+      if (lastOn && !syncBusy && !startBusy) RefreshSyncStatusQuiet();
+    };
     pollTimer.Start();
+
+    // Backend owns hybrid auto-sync (event debounce + rare safety-pull).
+    // Tray: boot catch-up, manual Sync, and status display only.
 
     // Defer heavy work: brand icon + start/sync off UI thread
     Task.Factory.StartNew(BootBackground);
@@ -149,6 +164,8 @@ sealed class TrayApp : ApplicationContext {
     var menu = new ContextMenuStrip();
     AddItem(menu, "Open panel", ShowPanel);
     AddItem(menu, "Open web", () => OpenUrl(WebUrl));
+    AddItem(menu, "Open phone URL", () => OpenUrl(PhoneWebUrl()));
+    AddItem(menu, "Copy phone URL", () => CopyText(PhoneWebUrl()));
     AddItem(menu, "Sync now", () => RunSync(false));
     menu.Items.Add(new ToolStripSeparator());
     AddItem(menu, "Restart servers", () => RestartStack());
@@ -191,6 +208,57 @@ sealed class TrayApp : ApplicationContext {
     try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); } catch {}
   }
 
+  static void CopyText(string text) {
+    try { Clipboard.SetText(text ?? ""); } catch {}
+  }
+
+  void RefreshPortsFromEnv() {
+    int ap, wp;
+    if (int.TryParse((ReadEnvValue("CHRONICUM_API_PORT") ?? "").Trim(), out ap) && ap > 0 && ap < 65536)
+      apiPort = ap;
+    if (int.TryParse((ReadEnvValue("CHRONICUM_WEB_PORT") ?? "").Trim(), out wp) && wp > 0 && wp < 65536)
+      webPort = wp;
+  }
+
+  string PhoneWebUrl() {
+    string origin = (ReadEnvValue("WEB_ORIGIN") ?? "").Trim();
+    if (!string.IsNullOrWhiteSpace(origin)) {
+      try {
+        var u = new Uri(origin);
+        if (!string.IsNullOrWhiteSpace(u.Host) && u.Host != "127.0.0.1" && u.Host != "localhost")
+          return u.GetLeftPart(UriPartial.Authority).TrimEnd('/') + "/";
+      } catch {}
+    }
+    string lan = DetectLanIpv4();
+    if (!string.IsNullOrWhiteSpace(lan))
+      return "http://" + lan + ":" + webPort + "/";
+    return WebUrl;
+  }
+
+  static string DetectLanIpv4() {
+    try {
+      foreach (var ni in System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces()) {
+        if (ni.OperationalStatus != System.Net.NetworkInformation.OperationalStatus.Up) continue;
+        if (ni.NetworkInterfaceType == System.Net.NetworkInformation.NetworkInterfaceType.Loopback) continue;
+        var props = ni.GetIPProperties();
+        foreach (var ua in props.UnicastAddresses) {
+          if (ua.Address.AddressFamily != AddressFamily.InterNetwork) continue;
+          string ip = ua.Address.ToString();
+          if (ip.StartsWith("192.168.") || ip.StartsWith("10."))
+            return ip;
+          // 172.16–172.31 private range
+          if (ip.StartsWith("172.")) {
+            string[] parts = ip.Split('.');
+            int second;
+            if (parts.Length > 1 && int.TryParse(parts[1], out second) && second >= 16 && second <= 31)
+              return ip;
+          }
+        }
+      }
+    } catch {}
+    return "";
+  }
+
   static bool PortOpen(int port, int timeoutMs) {
     try {
       using (var c = new TcpClient()) {
@@ -217,9 +285,10 @@ sealed class TrayApp : ApplicationContext {
 
   bool ProbeFast() {
     // Fail fast if ports closed; only then HTTP
-    bool apiPort = PortOpen(8010, 120);
-    bool webPort = PortOpen(3000, 120);
-    if (!apiPort || !webPort) return false;
+    RefreshPortsFromEnv();
+    bool apiListening = PortOpen(apiPort, 120);
+    bool webListening = PortOpen(webPort, 120);
+    if (!apiListening || !webListening) return false;
     bool api = false, web = false;
     Parallel.Invoke(
       () => { api = HttpOk(ApiHealth, 600); },
@@ -241,8 +310,12 @@ sealed class TrayApp : ApplicationContext {
     }
     Task.Factory.StartNew(() => {
       bool on = ProbeFast();
+      string detail = on
+        ? (":" + apiPort + "/:" + webPort + " · phone " + PhoneWebUrl())
+        : ("off · :" + apiPort + "/:" + webPort);
       Ui(() => {
         lastOn = on;
+        statusDetail = detail;
         ApplyTrayVisual(on, false);
         if (panel != null && !panel.IsDisposed)
           panel.RefreshUi(on, startBusy, syncBusy, lastSyncText, statusDetail);
@@ -287,6 +360,67 @@ sealed class TrayApp : ApplicationContext {
     return !(v == "0" || v == "false" || v == "no" || v == "off");
   }
 
+  void RefreshSyncStatusQuiet() {
+    if (!SyncRemoteConfigured()) return;
+    string token = LocalApiToken();
+    if (string.IsNullOrWhiteSpace(token)) return;
+    Task.Factory.StartNew(() => {
+      try {
+        RefreshPortsFromEnv();
+        var req = (HttpWebRequest)WebRequest.Create(SyncStatusUrl);
+        req.Method = "GET";
+        req.Timeout = 2500;
+        req.ReadWriteTimeout = 2500;
+        req.Proxy = null;
+        req.Headers["Authorization"] = "Bearer " + token;
+        using (var resp = (HttpWebResponse)req.GetResponse())
+        using (var sr = new StreamReader(resp.GetResponseStream())) {
+          string body = sr.ReadToEnd() ?? "";
+          string pushAt = ExtractJsonString(body, "last_push_at");
+          bool busy = body.IndexOf("\"busy\":true", StringComparison.OrdinalIgnoreCase) >= 0
+            || body.IndexOf("\"busy\": true", StringComparison.OrdinalIgnoreCase) >= 0;
+          bool dirty = body.IndexOf("\"dirty\":true", StringComparison.OrdinalIgnoreCase) >= 0
+            || body.IndexOf("\"dirty\": true", StringComparison.OrdinalIgnoreCase) >= 0;
+          string text;
+          if (busy) text = "Sync: running (auto)…";
+          else if (dirty) text = "Sync: pending…";
+          else if (!string.IsNullOrWhiteSpace(pushAt)) {
+            DateTime dt;
+            if (DateTime.TryParse(pushAt, out dt))
+              text = "Sync: OK · " + dt.ToLocalTime().ToString("HH:mm");
+            else
+              text = "Sync: OK";
+          } else text = "Sync: idle";
+          Ui(() => {
+            if (!syncBusy) {
+              lastSyncText = text;
+              if (panel != null && !panel.IsDisposed)
+                panel.RefreshUi(lastOn, startBusy, syncBusy, lastSyncText, statusDetail);
+            }
+          });
+        }
+      } catch {}
+    });
+  }
+
+  static string ExtractJsonString(string json, string key) {
+    if (string.IsNullOrEmpty(json) || string.IsNullOrEmpty(key)) return "";
+    string needle = "\"" + key + "\"";
+    int i = json.IndexOf(needle, StringComparison.OrdinalIgnoreCase);
+    if (i < 0) return "";
+    int colon = json.IndexOf(':', i + needle.Length);
+    if (colon < 0) return "";
+    int q1 = json.IndexOf('"', colon + 1);
+    if (q1 < 0) return "";
+    if (json.Length > colon + 1) {
+      string after = json.Substring(colon + 1).TrimStart();
+      if (after.StartsWith("null", StringComparison.OrdinalIgnoreCase)) return "";
+    }
+    int q2 = json.IndexOf('"', q1 + 1);
+    if (q2 < 0) return "";
+    return json.Substring(q1 + 1, q2 - q1 - 1);
+  }
+
   bool SyncRemoteConfigured() {
     return !string.IsNullOrWhiteSpace(ReadEnvValue("CHRONICUM_SYNC_REMOTE_URL"))
       && !string.IsNullOrWhiteSpace(ReadEnvValue("CHRONICUM_SYNC_TOKEN"));
@@ -326,12 +460,14 @@ sealed class TrayApp : ApplicationContext {
     Task.Factory.StartNew(() => {
       string resultText = "Sync: failed";
       bool ok = false;
+      bool busySkip = false;
       var sw = Stopwatch.StartNew();
       try {
-        var req = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:8010/api/sync/run");
+        RefreshPortsFromEnv();
+        var req = (HttpWebRequest)WebRequest.Create(SyncRunUrl);
         req.Method = "POST";
-        req.Timeout = 120000;
-        req.ReadWriteTimeout = 120000;
+        req.Timeout = 180000;
+        req.ReadWriteTimeout = 180000;
         req.ContentType = "application/json";
         req.Proxy = null;
         req.Headers["Authorization"] = "Bearer " + token;
@@ -346,17 +482,29 @@ sealed class TrayApp : ApplicationContext {
             ? ("Sync: OK · " + sw.Elapsed.TotalSeconds.ToString("0.0") + "s · " + DateTime.Now.ToString("HH:mm"))
             : ("Sync: error · " + DateTime.Now.ToString("HH:mm"));
         }
+      } catch (WebException wex) {
+        var http = wex.Response as HttpWebResponse;
+        if (http != null && (int)http.StatusCode == 409) {
+          busySkip = true;
+          resultText = "Sync: busy (auto) · " + DateTime.Now.ToString("HH:mm");
+          ok = true;
+        } else {
+          resultText = "Sync: " + TrimMsg(wex.Message);
+          ok = false;
+        }
       } catch (Exception ex) {
         resultText = "Sync: " + TrimMsg(ex.Message);
         ok = false;
       }
       string finalText = resultText;
       bool finalOk = ok;
+      bool skippedBusy = busySkip;
       Ui(() => {
         syncBusy = false;
+        if (!skippedBusy) lastAutoSyncUtc = DateTime.UtcNow;
         lastSyncText = finalText;
         RefreshTrayState(true);
-        if (!quiet) {
+        if (!quiet && !skippedBusy) {
           if (finalOk) tray.ShowBalloonTip(2000, "Chronicum", finalText, ToolTipIcon.Info);
           else MessageBox.Show(finalText, "Chronicum Sync", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
@@ -686,6 +834,7 @@ sealed class MiniPanel : Form {
       status.Text = running ? "Chronicum · ON" : "Chronicum · OFF";
       status.ForeColor = running ? Color.FromArgb(52, 211, 153) : Color.FromArgb(160, 166, 176);
     }
+    // detail already carries ports / phone URL from tray statusDetail
     btnStart.Enabled = !running && !startBusy;
     btnStop.Enabled = running && !startBusy;
     btnRestart.Enabled = !startBusy;

@@ -279,6 +279,11 @@ async def backfill_owner_isolation(conn: AsyncConnection, *, owner_email: str = 
     return owner_id
 
 
+SYNC_PEER_EXTRA_COLUMNS: dict[str, str] = {
+    "last_push_cursor": "VARCHAR(64)",
+}
+
+
 async def ensure_schema(conn: AsyncConnection, *, owner_email: str = "") -> None:
     from app.db import Base
     from app.search.fts5 import sync_sqlite_fts
@@ -292,6 +297,7 @@ async def ensure_schema(conn: AsyncConnection, *, owner_email: str = "") -> None
         await _add_missing(conn, "search_feedback", SEARCH_FEEDBACK_EXTRA_COLUMNS)
         await _add_missing(conn, "api_keys", API_KEY_EXTRA_COLUMNS)
         await _add_missing(conn, "corrections", CORRECTION_EXTRA_COLUMNS)
+        await _add_missing(conn, "sync_peer_state", SYNC_PEER_EXTRA_COLUMNS)
         await conn.execute(
             text("CREATE UNIQUE INDEX IF NOT EXISTS ix_users_username_norm ON users (username_norm)")
         )

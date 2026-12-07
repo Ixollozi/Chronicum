@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -249,6 +250,36 @@ async def test_client_messages_sync_and_cursor(tmp_path: Path):
         assert "mat-new" in ids
         assert "mat-old" not in ids
     await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_mark_local_change_debounces(monkeypatch):
+    import app.services.sync as sync_svc
+
+    calls: list[str] = []
+
+    async def _fake_once():
+        calls.append("run")
+        return {"ok": True}
+
+    monkeypatch.setattr(sync_svc, "remote_configured", lambda: True)
+    monkeypatch.setattr(sync_svc, "run_auto_sync_once", _fake_once)
+
+    class _S:
+        chronicum_sync_auto = True
+        chronicum_sync_debounce_sec = 2
+
+    monkeypatch.setattr(sync_svc, "get_settings", lambda: _S())
+    sync_svc._dirty = False
+    sync_svc._dirty_reason = ""
+    sync_svc._debounce_task = None
+
+    sync_svc.mark_local_change("a")
+    sync_svc.mark_local_change("b")
+    assert sync_svc._dirty is True
+    await asyncio.sleep(2.3)
+    assert calls == ["run"]
+    assert sync_svc._dirty is False
 
 
 @pytest.mark.asyncio

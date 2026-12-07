@@ -850,6 +850,12 @@ async def create_material(
     session.add(material)
     await session.commit()
     await session.refresh(material)
+    try:
+        from app.services.sync import mark_local_change
+
+        mark_local_change("material_create")
+    except Exception:
+        pass
     return CreateMaterialOutcome(material=material, already_exists=False)
 
 
@@ -1389,6 +1395,13 @@ async def process_material(session: AsyncSession, material_id: str, *, force_ful
             invalidate_graph_cache()
         except Exception:
             pass
+        # Settled card (done/preview/…) — not intermediate queued/processing ticks.
+        try:
+            from app.services.sync import mark_local_change
+
+            mark_local_change(f"material_{material.processing_status}")
+        except Exception:
+            pass
         log.info(
             "material_processed",
             material_id=material.id,
@@ -1441,4 +1454,10 @@ async def process_material(session: AsyncSession, material_id: str, *, force_ful
                 else:
                     material.error_message = f"{type(e).__name__}: {str(e)[:800]}"
             await session.commit()
+            try:
+                from app.services.sync import mark_local_change
+
+                mark_local_change(f"material_{material.processing_status}")
+            except Exception:
+                pass
         raise

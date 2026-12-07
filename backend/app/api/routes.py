@@ -429,6 +429,12 @@ async def update_score(
         m.usefulness_reason = ((m.usefulness_reason or "") + " [web]").strip()
     m.usefulness_updated_at = datetime.now(timezone.utc)
     await session.commit()
+    try:
+        from app.services.sync import mark_local_change
+
+        mark_local_change("material_usefulness")
+    except Exception:
+        pass
     await session.refresh(m)
     return to_detail(m)
 

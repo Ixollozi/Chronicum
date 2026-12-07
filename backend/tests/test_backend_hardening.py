@@ -121,6 +121,21 @@ def test_curl_cffi_fallback_refuses_private_url(monkeypatch):
 # --------------------------------------------------------------------------- app-level
 
 
+def _live_cors_origins() -> list[str]:
+    """Origins bound into CORSMiddleware at app import (may differ from a developer's .env)."""
+    from fastapi.middleware.cors import CORSMiddleware
+
+    for m in fastapi_app.user_middleware:
+        if m.cls is CORSMiddleware:
+            return list(m.kwargs.get("allow_origins") or [])
+    stack = fastapi_app.middleware_stack
+    while stack is not None:
+        if type(stack).__name__ == "CORSMiddleware":
+            return list(getattr(stack, "allow_origins", None) or [])
+        stack = getattr(stack, "app", None)
+    return list(get_settings().cors_origin_list)
+
+
 async def _client(tmp_path: Path, monkeypatch, **env: str):
     db = tmp_path / "hardening.db"
     monkeypatch.setenv("DATABASE_URL", f"sqlite+aiosqlite:///{db.as_posix()}")
@@ -216,11 +231,15 @@ async def test_body_limit_security_headers_cors_and_hidden_docs(tmp_path, monkey
             headers={"Origin": "https://evil.example", "Access-Control-Request-Method": "GET"},
         )
         assert evil.headers.get("access-control-allow-origin") is None
+        # Middleware is configured at import from local .env / defaults — assert against that list.
+        allowed = _live_cors_origins()
+        assert allowed, "CORSMiddleware has no allow_origins"
+        good = allowed[0]
         ok = await client.options(
             "/api/materials",
-            headers={"Origin": "http://localhost:3000", "Access-Control-Request-Method": "GET"},
+            headers={"Origin": good, "Access-Control-Request-Method": "GET"},
         )
-        assert ok.headers.get("access-control-allow-origin") == "http://localhost:3000"
+        assert ok.headers.get("access-control-allow-origin") == good
     finally:
         await _close(client, engine)
 

@@ -1,8 +1,10 @@
-<#
+﻿<#
 .SYNOPSIS
-  Fast, headless local launcher for Chronicum lite (API :8010 + Web :3000).
-  Stops existing Chronicum processes on ports 8010/3000, restarts them hidden
-  with logs under logs/, updates logs\local.pids, and verifies HTTP 200.
+  Fast, headless local launcher for Chronicum lite.
+  Default ports are uncommon (API :18710 + Web :13710) so other agents can keep
+  :3000/:8000/:8010. Override via CHRONICUM_API_PORT / CHRONICUM_WEB_PORT in .env.
+  Stops existing Chronicum listeners on those ports, restarts them hidden with
+  logs under logs/, updates logs\local.pids, and verifies HTTP 200.
 
 .PARAMETER Quick
   Tray-oriented mode: if already healthy, exit 0 immediately; faster health polls;
@@ -33,15 +35,17 @@ if (Test-Path $envScript) {
     . $envScript | Out-Null
 }
 
-$apiPort = if ($env:CHRONICUM_API_PORT) { [int]$env:CHRONICUM_API_PORT } else { 8010 }
-$webPort = 3000
+# Rare defaults — avoid colliding with typical agent/dev servers on 3000/8000/8010
+$apiPort = if ($env:CHRONICUM_API_PORT) { [int]$env:CHRONICUM_API_PORT } else { 18710 }
+$webPort = if ($env:CHRONICUM_WEB_PORT) { [int]$env:CHRONICUM_WEB_PORT } else { 13710 }
 $env:CHRONICUM_LITE = "true"
 $env:PYTHONUNBUFFERED = "1"
 $env:CHRONICUM_API_PORT = "$apiPort"
-if (-not $env:NEXT_PUBLIC_API_URL -or $env:NEXT_PUBLIC_API_URL -match ":8000(/|$)") {
+$env:CHRONICUM_WEB_PORT = "$webPort"
+if (-not $env:NEXT_PUBLIC_API_URL -or $env:NEXT_PUBLIC_API_URL -match ":(8000|8010)(/|$)") {
     $env:NEXT_PUBLIC_API_URL = "http://127.0.0.1:$apiPort"
 }
-if (-not $env:CHRONICUM_API_URL -or $env:CHRONICUM_API_URL -match ":8000(/|$)") {
+if (-not $env:CHRONICUM_API_URL -or $env:CHRONICUM_API_URL -match ":(8000|8010)(/|$)") {
     $env:CHRONICUM_API_URL = "http://127.0.0.1:$apiPort"
 }
 
