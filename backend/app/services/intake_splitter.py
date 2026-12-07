@@ -242,6 +242,28 @@ def _is_url_label_line(text: str) -> bool:
     return False
 
 
+def _paragraphs_are_narrative_with_refs(paragraphs: list[str], *, mode: str) -> bool:
+    """True for one article/post: multiple long prose paras + reference URLs, no task/rule items."""
+    urlish = 0
+    prose = 0
+    for p in paragraphs:
+        if _is_batch_header_line(p, mode=mode):
+            continue
+        if _is_url_label_line(p):
+            continue
+        if _ANY_EXPLICIT_PREFIX_RE.match(p):
+            return False
+        urls = extract_clean_urls(p)
+        rem = len(_strip_urls_and_noise(p))
+        if urls and rem < 80:
+            urlish += 1
+        elif rem >= 60:
+            prose += 1
+        elif urls:
+            urlish += 1
+    return prose >= 2 and urlish >= 1
+
+
 def _strip_urls_and_noise(text: str) -> str:
     without_urls = URL_RE.sub(" ", text or "")
     without_urls = _LIST_MARKER_RE.sub(" ", without_urls)
@@ -396,9 +418,16 @@ def _extract_units_from_url_block(
             )
         return units
 
-    # Split by blank lines when block has multiple paragraphs with URLs
+    # Split by blank lines when paragraphs look like independent link/items.
+    # Cohesive TG/article prose with reference URLs must stay ONE note — otherwise each
+    # paragraph becomes a junk card that later "vanishes" from the queue filter view.
     paragraphs = [p.strip() for p in re.split(r"\n\s*\n+", block) if p.strip()]
     if len(paragraphs) >= 2:
+        if _paragraphs_are_narrative_with_refs(paragraphs, mode=mode):
+            cleaned_block, item_kind = _infer_prefix_entry_kind(block, default_kind, mode=mode)
+            restored = _unmask_code_blocks(cleaned_block, code_blocks).strip()
+            if _meaningful_text(restored):
+                return [IntakeUnit(kind="note", text=restored, entry_kind=item_kind)]
         units = []
         for idx, para in enumerate(paragraphs):
             next_para = paragraphs[idx + 1] if idx + 1 < len(paragraphs) else ""

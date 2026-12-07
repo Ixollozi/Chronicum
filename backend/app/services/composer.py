@@ -20,7 +20,7 @@ from app.services.intake_splitter import (
 from app.services.processing import create_material, needs_enqueue
 from app.services.queue import enqueue_batch_materials, enqueue_material
 from app.services.sources import UnsupportedSourceError, classify_url
-from app.services.storage import text_sha256, url_sha256
+from app.services.storage import note_content_hash, url_sha256
 
 log = get_logger(__name__)
 
@@ -272,7 +272,7 @@ async def _enqueue_note(
         session,
         source_type="note",
         note_text=text,
-        content_hash=text_sha256(f"{entry_kind}:{text}"),
+        content_hash=note_content_hash(text, entry_kind=entry_kind),
         title=text[:80],
         entry_kind=entry_kind,
         user_id=user_id,
@@ -371,7 +371,7 @@ async def enqueue_intake_units(
                 session,
                 source_type="note",
                 note_text=unit.text,
-                content_hash=text_sha256(f"{unit.entry_kind}:{unit.text}"),
+                content_hash=note_content_hash(unit.text, entry_kind=unit.entry_kind),
                 title=unit.text[:80],
                 entry_kind=unit.entry_kind,
                 user_id=user_id,

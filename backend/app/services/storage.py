@@ -42,6 +42,51 @@ def text_sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def normalize_note_text(text: str) -> str:
+    """Stable note body for dedup: NFKC, CRLF→LF, trim, collapse blank runs."""
+    import re
+    import unicodedata
+
+    t = unicodedata.normalize("NFKC", text or "")
+    t = t.replace("\r\n", "\n").replace("\r", "\n")
+    lines = [re.sub(r"[ \t\f\v]+", " ", ln).strip() for ln in t.split("\n")]
+    out: list[str] = []
+    blank = False
+    for ln in lines:
+        if not ln:
+            if not blank and out:
+                out.append("")
+            blank = True
+            continue
+        out.append(ln)
+        blank = False
+    return "\n".join(out).strip()
+
+
+def note_content_hash(text: str, *, entry_kind: str = "knowledge") -> str:
+    """Canonical content_hash for text cards (notes / tasks / rules)."""
+    kind = (entry_kind or "knowledge").strip().lower() or "knowledge"
+    return text_sha256(f"{kind}:{normalize_note_text(text)}")
+
+
+def note_hash_aliases(text: str, *, entry_kind: str = "knowledge") -> list[str]:
+    """Canonical + legacy hashes so old rows still match on re-submit."""
+    kind = (entry_kind or "knowledge").strip().lower() or "knowledge"
+    raw = (text or "").strip()
+    norm = normalize_note_text(text)
+    ordered = [
+        text_sha256(f"{kind}:{norm}"),
+        text_sha256(f"{kind}:{raw}"),
+        text_sha256(norm),
+        text_sha256(raw),
+    ]
+    out: list[str] = []
+    for h in ordered:
+        if h and h not in out:
+            out.append(h)
+    return out
+
+
 def url_sha256(url: str) -> str:
     return hashlib.sha256(_canonical_url(url).encode("utf-8")).hexdigest()
 

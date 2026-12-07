@@ -788,6 +788,26 @@ async def find_duplicate(
     return result.scalars().first()
 
 
+async def find_duplicate_by_hashes(
+    session: AsyncSession,
+    hashes: list[str] | None,
+    *,
+    user_id: str | None = None,
+    scope_user: bool = False,
+) -> Material | None:
+    """First hit across candidate hashes (canonical + legacy note aliases)."""
+    seen: set[str] = set()
+    for h in hashes or []:
+        key = (h or "").strip()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        hit = await find_duplicate(session, key, user_id=user_id, scope_user=scope_user)
+        if hit:
+            return hit
+    return None
+
+
 @dataclass
 class CreateMaterialOutcome:
     material: Material
@@ -830,8 +850,22 @@ async def create_material(
         kind = EntryKind.KNOWLEDGE.value
 
     owner = str(user_id) if user_id is not None else None
-    dup = await find_duplicate(session, content_hash, user_id=owner, scope_user=True)
+    from app.services.storage import note_content_hash, note_hash_aliases
+
+    store_hash = content_hash
+    lookup_hashes: list[str] = []
+    if source_type == "note" and note_text:
+        store_hash = note_content_hash(note_text, entry_kind=kind)
+        lookup_hashes.extend(note_hash_aliases(note_text, entry_kind=kind))
+    if content_hash:
+        lookup_hashes.insert(0, content_hash)
+    dup = await find_duplicate_by_hashes(session, lookup_hashes, user_id=owner, scope_user=True)
     if dup:
+        # Backfill canonical hash on legacy rows so future lookups stay O(1).
+        if store_hash and dup.content_hash != store_hash:
+            dup.content_hash = store_hash
+            await session.commit()
+            await session.refresh(dup)
         return CreateMaterialOutcome(material=dup, already_exists=True)
 
     material = Material(
@@ -841,7 +875,7 @@ async def create_material(
         entry_kind=kind,
         source_url=source_url,
         file_path=file_path,
-        content_hash=content_hash,
+        content_hash=store_hash,
         user_id=owner,
         telegram_chat_id=chat_id,
         raw_text=note_text if source_type == "note" else None,
@@ -1072,7 +1106,14 @@ async def _apply_card(session: AsyncSession, material: Material, card, cat_map, 
             if getattr(mt, "tag", None) and getattr(mt.tag, "name", None)
         ]
         return (cat.name if cat else None), existing_tags
-    material.tags.clear()
+    # Explicit delete (not collection.clear) — safer under sync concurrency.
+    existing_links = list(
+        (
+            await session.execute(select(MaterialTag).where(MaterialTag.material_id == material.id))
+        ).scalars().all()
+    )
+    for link in existing_links:
+        await session.delete(link)
     await session.flush()
 
     seen_tag_ids: set[int] = set()

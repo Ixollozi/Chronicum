@@ -166,6 +166,28 @@ def test_split_plain_lines_in_task_mode():
     assert all(u.kind == "note" and u.entry_kind == EntryKind.TASK.value for u in units)
 
 
+def test_narrative_post_with_reference_urls_stays_one_card():
+    """TG/article prose with a couple of links must NOT explode into paragraph junk cards."""
+    raw = (
+        "📸 Разработчик сделал бесплатную замену коробке за $799, которая умеет искать по записям с камер\n\n"
+        "https://github.com/seeARMS/keystone\n\n"
+        "Поиск появляется прямо в UniFi Protect. Для него не нужна отдельная видеокарта или подписка "
+        "на нейросеть. Если хочется ещё и получать описания событий вроде «белая машина свернула во двор», "
+        "можно отдельно подключить модель через Ollama или облачный API. Keystone умеет индексировать и старые события,\n\n"
+        "Главное ограничение: нужен UniFi Protect 7.3 или новее. Если у тебя просто Wi-Fi-камера со своим "
+        "приложением, Keystone сам по себе поиск туда не добавит. На сайте можно посмотреть, как выглядят "
+        "результаты поиска и панель на тестовых данных.\n\n"
+        "https://keystone.armstr.ng/\n\n"
+        "Штука нишевая, но если у вас где-то на работе/дома есть камеры, может пригодиться."
+    )
+    units = split_intake_items(raw, mode="auto")
+    assert len(units) == 1
+    assert units[0].kind == "note"
+    assert "https://github.com/seeARMS/keystone" in units[0].text
+    assert "https://keystone.armstr.ng/" in units[0].text
+    assert "UniFi Protect" in units[0].text
+
+
 def test_preserves_cohesive_note_code_blocks_and_howto_guides():
     # Multi-paragraph cohesive essay stays 1 card
     essay = (

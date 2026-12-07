@@ -91,6 +91,49 @@ async def test_lww_newer_wins_and_user_remap(tmp_path: Path):
 
 
 @pytest.mark.asyncio
+async def test_skip_apply_while_local_processing(tmp_path: Path):
+    """In-flight local jobs must not be clobbered by sync (material_tags race)."""
+    engine, factory = await _session_factory(tmp_path, "busy_guard.db")
+    async with factory() as session:
+        now = datetime.now(timezone.utc)
+        session.add(
+            Material(
+                id="mat-busy",
+                title="local processing",
+                source_type="note",
+                user_id="user-local",
+                processing_status=ProcessingStatus.PROCESSING.value,
+                digest=None,
+                updated_at=now - timedelta(minutes=1),
+                created_at=now - timedelta(hours=1),
+            )
+        )
+        await session.commit()
+        result = await apply_remote_batch(
+            session,
+            _auth(),
+            {
+                "materials": [
+                    {
+                        "id": "mat-busy",
+                        "title": "remote rewrite",
+                        "source_type": "note",
+                        "processing_status": ProcessingStatus.QUEUED.value,
+                        "digest": "remote",
+                        "updated_at": (now + timedelta(minutes=5)).isoformat(),
+                        "tags": [{"name": "x", "proposed": True}],
+                    }
+                ]
+            },
+        )
+        assert result["materials"]["skipped"] == 1
+        m = (await session.execute(select(Material).where(Material.id == "mat-busy"))).scalars().first()
+        assert m.title == "local processing"
+        assert m.processing_status == ProcessingStatus.PROCESSING.value
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_skip_overwriting_done_with_queued(tmp_path: Path):
     engine, factory = await _session_factory(tmp_path, "done_guard.db")
     async with factory() as session:
@@ -129,6 +172,161 @@ async def test_skip_overwriting_done_with_queued(tmp_path: Path):
         assert m.title == "done local"
         assert m.digest == "keep-me"
         assert m.processing_status == ProcessingStatus.DONE.value
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_stale_tombstone_does_not_delete_newer_material(tmp_path: Path):
+    engine, factory = await _session_factory(tmp_path, "stale_tomb.db")
+    async with factory() as session:
+        old = datetime.now(timezone.utc) - timedelta(hours=1)
+        new = datetime.now(timezone.utc)
+        session.add(
+            Material(
+                id="mat-keep",
+                title="newer live",
+                source_type="note",
+                user_id="user-local",
+                processing_status=ProcessingStatus.DONE.value,
+                digest="keep",
+                updated_at=new,
+                created_at=old,
+            )
+        )
+        await session.commit()
+        result = await apply_remote_batch(
+            session,
+            _auth(),
+            {
+                "tombstones": [
+                    {
+                        "entity_type": "material",
+                        "entity_id": "mat-keep",
+                        "deleted_at": old.isoformat(),
+                    }
+                ]
+            },
+        )
+        assert result["tombstones"]["skipped"] == 1
+        m = (await session.execute(select(Material).where(Material.id == "mat-keep"))).scalars().first()
+        assert m is not None
+        assert m.title == "newer live"
+        assert (await session.execute(select(SyncTombstone))).scalars().first() is None
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_batch_newer_material_beats_older_tombstone(tmp_path: Path):
+    engine, factory = await _session_factory(tmp_path, "batch_conflict.db")
+    async with factory() as session:
+        old = datetime.now(timezone.utc) - timedelta(hours=1)
+        new = datetime.now(timezone.utc)
+        result = await apply_remote_batch(
+            session,
+            _auth(),
+            {
+                "materials": [
+                    {
+                        "id": "mat-race",
+                        "title": "resurrected",
+                        "source_type": "note",
+                        "processing_status": ProcessingStatus.DONE.value,
+                        "digest": "alive",
+                        "updated_at": new.isoformat(),
+                        "created_at": old.isoformat(),
+                        "tags": [],
+                    }
+                ],
+                "tombstones": [
+                    {
+                        "entity_type": "material",
+                        "entity_id": "mat-race",
+                        "deleted_at": old.isoformat(),
+                    }
+                ],
+            },
+        )
+        assert result["materials"]["applied"] == 1
+        assert result["tombstones"]["applied"] == 0
+        m = (await session.execute(select(Material).where(Material.id == "mat-race"))).scalars().first()
+        assert m is not None
+        assert m.digest == "alive"
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_partial_payload_preserves_local_fields(tmp_path: Path):
+    engine, factory = await _session_factory(tmp_path, "partial.db")
+    async with factory() as session:
+        now = datetime.now(timezone.utc)
+        session.add(
+            Material(
+                id="mat-partial",
+                title="full local",
+                source_type="note",
+                user_id="user-local",
+                processing_status=ProcessingStatus.DONE.value,
+                digest="local-digest",
+                summary="local-summary",
+                updated_at=now - timedelta(minutes=5),
+                created_at=now - timedelta(hours=1),
+            )
+        )
+        await session.commit()
+        await apply_remote_batch(
+            session,
+            _auth(),
+            {
+                "materials": [
+                    {
+                        "id": "mat-partial",
+                        "title": "remote title",
+                        "source_type": "note",
+                        "processing_status": ProcessingStatus.DONE.value,
+                        "digest": None,
+                        "summary": None,
+                        "updated_at": now.isoformat(),
+                    }
+                ]
+            },
+        )
+        m = (await session.execute(select(Material).where(Material.id == "mat-partial"))).scalars().first()
+        assert m.title == "remote title"
+        assert m.digest == "local-digest"
+        assert m.summary == "local-summary"
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_collect_does_not_export_material_and_tombstone_together(tmp_path: Path):
+    engine, factory = await _session_factory(tmp_path, "export_dedupe.db")
+    async with factory() as session:
+        now = datetime.now(timezone.utc)
+        session.add(
+            Material(
+                id="mat-dup",
+                title="live",
+                source_type="note",
+                user_id="user-local",
+                processing_status=ProcessingStatus.DONE.value,
+                updated_at=now,
+                created_at=now - timedelta(hours=1),
+            )
+        )
+        session.add(
+            SyncTombstone(
+                entity_type="material",
+                entity_id="mat-dup",
+                user_id="user-local",
+                deleted_at=now - timedelta(minutes=10),
+            )
+        )
+        await session.commit()
+        batch = await collect_changes_since(session, _auth(), since=None, limit=50)
+        ids = {m["id"] for m in batch["materials"]}
+        tomb_ids = {t["entity_id"] for t in batch["tombstones"] if t["entity_type"] == "material"}
+        assert "mat-dup" in ids
+        assert "mat-dup" not in tomb_ids
     await engine.dispose()
 
 
