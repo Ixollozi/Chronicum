@@ -14,8 +14,8 @@ using System.Windows.Forms;
 [assembly: AssemblyProduct("Chronicum")]
 [assembly: AssemblyDescription("Chronicum local API+Web tray launcher")]
 [assembly: AssemblyCompany("Ixollozi")]
-[assembly: AssemblyVersion("1.1.0.0")]
-[assembly: AssemblyFileVersion("1.1.0.0")]
+[assembly: AssemblyVersion("1.2.0.0")]
+[assembly: AssemblyFileVersion("1.2.0.0")]
 
 static class Program {
   [STAThread]
@@ -68,6 +68,33 @@ sealed class TrayApp : ApplicationContext {
   string WebUrl { get { return "http://127.0.0.1:" + webPort + "/"; } }
   string SyncRunUrl { get { return "http://127.0.0.1:" + apiPort + "/api/sync/run"; } }
   string SyncStatusUrl { get { return "http://127.0.0.1:" + apiPort + "/api/sync/status"; } }
+  string LanIp { get { return DetectLanIpv4(); } }
+  string PhoneLanWebUrl {
+    get {
+      string lan = LanIp;
+      return string.IsNullOrWhiteSpace(lan) ? "" : ("http://" + lan + ":" + webPort + "/");
+    }
+  }
+  string PhoneLanApiHealth {
+    get {
+      string lan = LanIp;
+      return string.IsNullOrWhiteSpace(lan) ? "" : ("http://" + lan + ":" + apiPort + "/health");
+    }
+  }
+  string PhoneNipWebUrl {
+    get {
+      string lan = LanIp;
+      return string.IsNullOrWhiteSpace(lan) ? "" : ("http://" + lan + ".nip.io:" + webPort + "/");
+    }
+  }
+  string SyncRemoteHost {
+    get {
+      string raw = (ReadEnvValue("CHRONICUM_SYNC_REMOTE_URL") ?? "").Trim();
+      if (string.IsNullOrWhiteSpace(raw)) return "";
+      try { return new Uri(raw).GetLeftPart(UriPartial.Authority); }
+      catch { return raw; }
+    }
+  }
 
   public TrayApp() {
     trayDir = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
@@ -132,9 +159,12 @@ sealed class TrayApp : ApplicationContext {
       }
     } catch {}
 
-    bool on = ProbeFast();
+    bool apiOk, webOk, lanOk;
+    bool on = ProbeDetailed(out apiOk, out webOk, out lanOk);
+    string detail = BuildStatusDetail(on, apiOk, webOk, lanOk);
     Ui(() => {
       lastOn = on;
+      statusDetail = detail;
       ApplyTrayVisual(on, startBusy || syncBusy);
       if (panel != null && !panel.IsDisposed)
         panel.RefreshUi(on, startBusy, syncBusy, lastSyncText, statusDetail);
@@ -162,17 +192,56 @@ sealed class TrayApp : ApplicationContext {
 
   ContextMenuStrip BuildMenu() {
     var menu = new ContextMenuStrip();
-    AddItem(menu, "Open panel", ShowPanel);
-    AddItem(menu, "Open web", () => OpenUrl(WebUrl));
-    AddItem(menu, "Open phone URL", () => OpenUrl(PhoneWebUrl()));
-    AddItem(menu, "Copy phone URL", () => CopyText(PhoneWebUrl()));
-    AddItem(menu, "Sync now", () => RunSync(false));
+    AddItem(menu, "Open panel (full info)", ShowPanel);
     menu.Items.Add(new ToolStripSeparator());
+    AddItem(menu, "Open web (PC)", () => OpenUrl(WebUrl));
+    AddItem(menu, "Open phone (LAN)", () => OpenUrl(FirstNonEmpty(PhoneLanWebUrl, PhoneWebUrl())));
+    AddItem(menu, "Open phone (nip.io)", () => {
+      string u = PhoneNipWebUrl;
+      if (!string.IsNullOrWhiteSpace(u)) OpenUrl(u);
+    });
+    menu.Items.Add(new ToolStripSeparator());
+    AddItem(menu, "Copy all links", () => CopyText(BuildLinksBlock()));
+    AddItem(menu, "Copy PC web", () => CopyText(WebUrl));
+    AddItem(menu, "Copy phone LAN", () => CopyText(FirstNonEmpty(PhoneLanWebUrl, PhoneWebUrl())));
+    AddItem(menu, "Copy phone nip.io", () => CopyText(PhoneNipWebUrl));
+    AddItem(menu, "Copy API health", () => CopyText(ApiHealth));
+    menu.Items.Add(new ToolStripSeparator());
+    AddItem(menu, "Sync now", () => RunSync(false));
     AddItem(menu, "Restart servers", () => RestartStack());
     menu.Items.Add(new ToolStripSeparator());
     AddItem(menu, "Quit tray (keep servers)", () => ExitApp(false));
     AddItem(menu, "Quit + Stop", () => ExitApp(true));
     return menu;
+  }
+
+  static string FirstNonEmpty(params string[] values) {
+    if (values == null) return "";
+    foreach (var v in values) {
+      if (!string.IsNullOrWhiteSpace(v)) return v;
+    }
+    return "";
+  }
+
+  string BuildLinksBlock() {
+    RefreshPortsFromEnv();
+    var lines = new List<string>();
+    lines.Add("Chronicum local");
+    lines.Add("PC web:    " + WebUrl);
+    lines.Add("API health: " + ApiHealth);
+    string lanWeb = PhoneLanWebUrl;
+    string lanApi = PhoneLanApiHealth;
+    string nip = PhoneNipWebUrl;
+    string preferred = PhoneWebUrl();
+    if (!string.IsNullOrWhiteSpace(lanWeb)) lines.Add("Phone LAN:  " + lanWeb);
+    if (!string.IsNullOrWhiteSpace(lanApi)) lines.Add("Phone API:  " + lanApi);
+    if (!string.IsNullOrWhiteSpace(nip)) lines.Add("Phone OAuth: " + nip);
+    if (!string.IsNullOrWhiteSpace(preferred) && preferred != lanWeb && preferred != nip)
+      lines.Add("WEB_ORIGIN: " + preferred);
+    string remote = SyncRemoteHost;
+    if (!string.IsNullOrWhiteSpace(remote)) lines.Add("Sync remote: " + remote);
+    lines.Add("Ports: API " + apiPort + " · Web " + webPort);
+    return string.Join(Environment.NewLine, lines.ToArray());
   }
 
   static void AddItem(ContextMenuStrip menu, string text, Action action) {
@@ -182,6 +251,8 @@ sealed class TrayApp : ApplicationContext {
   }
 
   void ShowPanel() {
+    if (string.IsNullOrWhiteSpace(statusDetail) || !statusDetail.Contains("PC web"))
+      RefreshTrayState(forceProbe: true);
     if (panel != null && !panel.IsDisposed) {
       panel.RefreshUi(lastOn, startBusy, syncBusy, lastSyncText, statusDetail);
       panel.ShowNearTray();
@@ -197,6 +268,8 @@ sealed class TrayApp : ApplicationContext {
       () => RunSync(false),
       () => RestartStack(),
       () => OpenUrl(WebUrl),
+      () => OpenUrl(FirstNonEmpty(PhoneLanWebUrl, PhoneWebUrl())),
+      () => CopyText(BuildLinksBlock()),
       () => ExitApp(false),
       () => ExitApp(true)
     );
@@ -236,27 +309,37 @@ sealed class TrayApp : ApplicationContext {
   }
 
   static string DetectLanIpv4() {
+    // Prefer real Wi-Fi/Ethernet 192.168/10 over VPN (Radmin 26.x, WARP 172.16, etc.).
+    string best192 = "";
+    string best10 = "";
+    string best172 = "";
     try {
       foreach (var ni in System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces()) {
         if (ni.OperationalStatus != System.Net.NetworkInformation.OperationalStatus.Up) continue;
         if (ni.NetworkInterfaceType == System.Net.NetworkInformation.NetworkInterfaceType.Loopback) continue;
+        string name = (ni.Name ?? "") + " " + (ni.Description ?? "");
+        string nameL = name.ToLowerInvariant();
+        if (nameL.Contains("radmin") || nameL.Contains("warp") || nameL.Contains("vpn")
+            || nameL.Contains("virtual") || nameL.Contains("vethernet") || nameL.Contains("hyper-v"))
+          continue;
         var props = ni.GetIPProperties();
         foreach (var ua in props.UnicastAddresses) {
           if (ua.Address.AddressFamily != AddressFamily.InterNetwork) continue;
           string ip = ua.Address.ToString();
-          if (ip.StartsWith("192.168.") || ip.StartsWith("10."))
-            return ip;
-          // 172.16–172.31 private range
-          if (ip.StartsWith("172.")) {
+          if (ip.StartsWith("192.168.") && string.IsNullOrEmpty(best192)) best192 = ip;
+          else if (ip.StartsWith("10.") && string.IsNullOrEmpty(best10)) best10 = ip;
+          else if (ip.StartsWith("172.") && string.IsNullOrEmpty(best172)) {
             string[] parts = ip.Split('.');
             int second;
             if (parts.Length > 1 && int.TryParse(parts[1], out second) && second >= 16 && second <= 31)
-              return ip;
+              best172 = ip;
           }
         }
       }
     } catch {}
-    return "";
+    if (!string.IsNullOrEmpty(best192)) return best192;
+    if (!string.IsNullOrEmpty(best10)) return best10;
+    return best172;
   }
 
   static bool PortOpen(int port, int timeoutMs) {
@@ -284,17 +367,72 @@ sealed class TrayApp : ApplicationContext {
   }
 
   bool ProbeFast() {
-    // Fail fast if ports closed; only then HTTP
+    bool api, web, lan;
+    return ProbeDetailed(out api, out web, out lan);
+  }
+
+  bool ProbeDetailed(out bool apiOk, out bool webOk, out bool lanOk) {
+    apiOk = false;
+    webOk = false;
+    lanOk = false;
     RefreshPortsFromEnv();
     bool apiListening = PortOpen(apiPort, 120);
     bool webListening = PortOpen(webPort, 120);
-    if (!apiListening || !webListening) return false;
-    bool api = false, web = false;
+    if (!apiListening && !webListening) return false;
+    bool api = false, web = false, lan = false;
+    string lanApi = PhoneLanApiHealth;
     Parallel.Invoke(
-      () => { api = HttpOk(ApiHealth, 600); },
-      () => { web = HttpOk(WebUrl, 800); }
+      () => { if (apiListening) api = HttpOk(ApiHealth, 600); },
+      () => { if (webListening) web = HttpOk(WebUrl, 800); },
+      () => {
+        if (!string.IsNullOrWhiteSpace(lanApi))
+          lan = HttpOk(lanApi, 900);
+      }
     );
+    apiOk = api;
+    webOk = web;
+    lanOk = lan;
     return api && web;
+  }
+
+  string BuildStatusDetail(bool on, bool apiOk, bool webOk, bool lanOk) {
+    RefreshPortsFromEnv();
+    var lines = new List<string>();
+    lines.Add((on ? "Stack ON" : "Stack OFF")
+      + " · API :" + apiPort + (apiOk ? " ✓" : " ✗")
+      + " · Web :" + webPort + (webOk ? " ✓" : " ✗")
+      + " · LAN " + (lanOk ? "✓" : "✗"));
+    lines.Add("");
+    lines.Add("PC web");
+    lines.Add(WebUrl);
+    lines.Add("API health");
+    lines.Add(ApiHealth);
+    string lanWeb = PhoneLanWebUrl;
+    string lanApi = PhoneLanApiHealth;
+    string nip = PhoneNipWebUrl;
+    if (!string.IsNullOrWhiteSpace(lanWeb)) {
+      lines.Add("Phone (LAN)");
+      lines.Add(lanWeb);
+    }
+    if (!string.IsNullOrWhiteSpace(lanApi)) {
+      lines.Add("Phone API");
+      lines.Add(lanApi);
+    }
+    if (!string.IsNullOrWhiteSpace(nip)) {
+      lines.Add("Phone OAuth (nip.io)");
+      lines.Add(nip);
+    }
+    string preferred = PhoneWebUrl();
+    if (!string.IsNullOrWhiteSpace(preferred) && preferred != lanWeb && preferred != nip) {
+      lines.Add("WEB_ORIGIN");
+      lines.Add(preferred);
+    }
+    string remote = SyncRemoteHost;
+    lines.Add("Sync remote");
+    lines.Add(string.IsNullOrWhiteSpace(remote) ? "(not configured)" : remote);
+    string lan = LanIp;
+    lines.Add("LAN IP: " + (string.IsNullOrWhiteSpace(lan) ? "(none)" : lan));
+    return string.Join(Environment.NewLine, lines.ToArray());
   }
 
   void RefreshTrayState(bool forceProbe) {
@@ -309,10 +447,9 @@ sealed class TrayApp : ApplicationContext {
       return;
     }
     Task.Factory.StartNew(() => {
-      bool on = ProbeFast();
-      string detail = on
-        ? (":" + apiPort + "/:" + webPort + " · phone " + PhoneWebUrl())
-        : ("off · :" + apiPort + "/:" + webPort);
+      bool apiOk, webOk, lanOk;
+      bool on = ProbeDetailed(out apiOk, out webOk, out lanOk);
+      string detail = BuildStatusDetail(on, apiOk, webOk, lanOk);
       Ui(() => {
         lastOn = on;
         statusDetail = detail;
@@ -326,8 +463,13 @@ sealed class TrayApp : ApplicationContext {
   void ApplyTrayVisual(bool on, bool busyNow) {
     Icon ic = on ? (_brandOn ?? iconOn) : iconOff;
     try { tray.Icon = ic; } catch {}
-    if (busyNow) tray.Text = startBusy ? "Chronicum · starting…" : "Chronicum · syncing…";
-    else tray.Text = on ? "Chronicum · ON" : "Chronicum · OFF";
+    // NotifyIcon.Text max ~63 chars on Windows
+    string tip;
+    if (busyNow) tip = startBusy ? "Chronicum · starting…" : "Chronicum · syncing…";
+    else if (on) tip = "Chronicum ON · :" + apiPort + "/:" + webPort + " · click = links";
+    else tip = "Chronicum OFF · click for panel";
+    if (tip.Length > 63) tip = tip.Substring(0, 63);
+    try { tray.Text = tip; } catch {}
   }
 
   void LoadEnvCache() {
@@ -454,7 +596,6 @@ sealed class TrayApp : ApplicationContext {
 
     syncBusy = true;
     lastSyncText = "Sync: running…";
-    statusDetail = "";
     RefreshTrayState(false);
 
     Task.Factory.StartNew(() => {
@@ -524,10 +665,13 @@ sealed class TrayApp : ApplicationContext {
       MessageBox.Show("start-local.ps1 not found", "Chronicum", MessageBoxButtons.OK, MessageBoxIcon.Error);
       return;
     }
-    if (ProbeFast()) {
+    bool apiOk0, webOk0, lanOk0;
+    if (ProbeDetailed(out apiOk0, out webOk0, out lanOk0)) {
       lastOn = true;
-      statusDetail = "already running";
+      statusDetail = BuildStatusDetail(true, apiOk0, webOk0, lanOk0);
       ApplyTrayVisual(true, false);
+      if (panel != null && !panel.IsDisposed)
+        panel.RefreshUi(true, false, syncBusy, lastSyncText, statusDetail);
       if (syncAfter && SyncAutoEnabled()) RunSync(true);
       return;
     }
@@ -541,19 +685,19 @@ sealed class TrayApp : ApplicationContext {
     Task.Factory.StartNew(() => {
       var sw = Stopwatch.StartNew();
       int code = RunPs1QuickStart();
-      // brief poll if script returned early
-      bool on = false;
+      bool apiOk = false, webOk = false, lanOk = false, on = false;
       for (int i = 0; i < 40 && !on; i++) {
-        on = ProbeFast();
+        on = ProbeDetailed(out apiOk, out webOk, out lanOk);
         if (!on) Thread.Sleep(150);
       }
       sw.Stop();
+      string detail = on
+        ? BuildStatusDetail(true, apiOk, webOk, lanOk)
+        : ("start failed (" + code + ")" + Environment.NewLine + BuildStatusDetail(false, apiOk, webOk, lanOk));
       Ui(() => {
         startBusy = false;
         lastOn = on;
-        statusDetail = on
-          ? ("up in " + sw.Elapsed.TotalSeconds.ToString("0.0") + "s")
-          : ("start failed (" + code + ")");
+        statusDetail = detail;
         ApplyTrayVisual(on, syncBusy);
         if (panel != null && !panel.IsDisposed)
           panel.RefreshUi(on, false, syncBusy, lastSyncText, statusDetail);
@@ -564,7 +708,9 @@ sealed class TrayApp : ApplicationContext {
           return;
         }
         if (on) {
-          tray.ShowBalloonTip(1800, "Chronicum", "Готово · " + statusDetail, ToolTipIcon.Info);
+          tray.ShowBalloonTip(2200, "Chronicum",
+            "ON · :" + apiPort + "/:" + webPort + " · " + sw.Elapsed.TotalSeconds.ToString("0.0") + "s",
+            ToolTipIcon.Info);
           if (syncAfter && SyncAutoEnabled()) RunSync(true);
         }
       });
@@ -580,15 +726,18 @@ sealed class TrayApp : ApplicationContext {
       RunPs1(stopPs1, null);
       Thread.Sleep(300);
       int code = RunPs1QuickStart();
-      bool on = false;
+      bool apiOk = false, webOk = false, lanOk = false, on = false;
       for (int i = 0; i < 50 && !on; i++) {
-        on = ProbeFast();
+        on = ProbeDetailed(out apiOk, out webOk, out lanOk);
         if (!on) Thread.Sleep(150);
       }
+      string detail = on
+        ? BuildStatusDetail(true, apiOk, webOk, lanOk)
+        : ("restart failed (" + code + ")" + Environment.NewLine + BuildStatusDetail(false, apiOk, webOk, lanOk));
       Ui(() => {
         startBusy = false;
         lastOn = on;
-        statusDetail = on ? "restarted" : ("restart failed (" + code + ")");
+        statusDetail = detail;
         ApplyTrayVisual(on, syncBusy);
         if (panel != null && !panel.IsDisposed)
           panel.RefreshUi(on, false, syncBusy, lastSyncText, statusDetail);
@@ -604,10 +753,11 @@ sealed class TrayApp : ApplicationContext {
     Task.Factory.StartNew(() => {
       RunPs1(stopPs1, null);
       Thread.Sleep(200);
+      string detail = "stopped" + Environment.NewLine + BuildStatusDetail(false, false, false, false);
       Ui(() => {
         startBusy = false;
         lastOn = false;
-        statusDetail = "stopped";
+        statusDetail = detail;
         ApplyTrayVisual(false, syncBusy);
         if (panel != null && !panel.IsDisposed)
           panel.RefreshUi(false, false, syncBusy, lastSyncText, statusDetail);
@@ -727,8 +877,8 @@ sealed class TrayApp : ApplicationContext {
 
 sealed class MiniPanel : Form {
   readonly Label status;
-  readonly Label detail;
   readonly Label syncStatus;
+  readonly TextBox infoBox;
   readonly Button btnStart;
   readonly Button btnStop;
   readonly Button btnSync;
@@ -743,15 +893,17 @@ sealed class MiniPanel : Form {
     Action onSync,
     Action onRestart,
     Action onOpenWeb,
+    Action onOpenPhone,
+    Action onCopyLinks,
     Action onQuitKeep,
     Action onQuitStop
   ) {
-    Text = "Chronicum";
+    Text = "Chronicum Local";
     FormBorderStyle = FormBorderStyle.FixedToolWindow;
     ShowInTaskbar = false;
     TopMost = true;
     StartPosition = FormStartPosition.Manual;
-    ClientSize = new Size(268, 236);
+    ClientSize = new Size(360, 430);
     BackColor = Color.FromArgb(24, 28, 36);
     ForeColor = Color.White;
     Font = new Font("Segoe UI", 9f);
@@ -759,52 +911,70 @@ sealed class MiniPanel : Form {
     status = new Label {
       AutoSize = false,
       Location = new Point(12, 8),
-      Size = new Size(244, 22),
-      Font = new Font("Segoe UI", 10f, FontStyle.Bold)
-    };
-    detail = new Label {
-      AutoSize = false,
-      Location = new Point(12, 30),
-      Size = new Size(244, 18),
-      ForeColor = Color.FromArgb(150, 156, 166)
+      Size = new Size(336, 22),
+      Font = new Font("Segoe UI", 10.5f, FontStyle.Bold)
     };
     syncStatus = new Label {
       AutoSize = false,
-      Location = new Point(12, 48),
-      Size = new Size(244, 18),
+      Location = new Point(12, 30),
+      Size = new Size(336, 18),
       ForeColor = Color.FromArgb(150, 156, 166)
     };
+    infoBox = new TextBox {
+      Multiline = true,
+      ReadOnly = true,
+      BorderStyle = BorderStyle.FixedSingle,
+      ScrollBars = ScrollBars.Vertical,
+      Location = new Point(12, 52),
+      Size = new Size(336, 210),
+      BackColor = Color.FromArgb(16, 18, 22),
+      ForeColor = Color.FromArgb(220, 224, 230),
+      Font = new Font("Consolas", 8.5f),
+      WordWrap = false,
+      ShortcutsEnabled = true
+    };
     Controls.Add(status);
-    Controls.Add(detail);
     Controls.Add(syncStatus);
+    Controls.Add(infoBox);
 
-    btnStart = MakeBtn("Start", 12, 74, 118, 30, Color.FromArgb(52, 211, 153), Color.FromArgb(10, 14, 20));
-    btnStop = MakeBtn("Stop", 138, 74, 118, 30, Color.FromArgb(55, 62, 74), Color.White);
+    btnStart = MakeBtn("Start", 12, 274, 164, 30, Color.FromArgb(52, 211, 153), Color.FromArgb(10, 14, 20));
+    btnStop = MakeBtn("Stop", 184, 274, 164, 30, Color.FromArgb(55, 62, 74), Color.White);
     btnStart.Click += (s, e) => onStart();
     btnStop.Click += (s, e) => onStop();
     Controls.Add(btnStart);
     Controls.Add(btnStop);
 
-    btnSync = MakeBtn("Sync", 12, 110, 118, 28, Color.FromArgb(56, 189, 248), Color.FromArgb(10, 14, 20));
-    btnRestart = MakeBtn("Restart", 138, 110, 118, 28, Color.FromArgb(45, 52, 64), Color.White);
+    btnSync = MakeBtn("Sync", 12, 310, 164, 28, Color.FromArgb(56, 189, 248), Color.FromArgb(10, 14, 20));
+    btnRestart = MakeBtn("Restart", 184, 310, 164, 28, Color.FromArgb(45, 52, 64), Color.White);
     btnSync.Click += (s, e) => onSync();
     btnRestart.Click += (s, e) => onRestart();
     Controls.Add(btnSync);
     Controls.Add(btnRestart);
 
-    var openWeb = MakeBtn("Open web", 12, 146, 244, 26, Color.FromArgb(45, 52, 64), Color.White);
+    var openWeb = MakeBtn("Open PC", 12, 344, 108, 26, Color.FromArgb(45, 52, 64), Color.White);
     openWeb.Click += (s, e) => onOpenWeb();
+    var openPhone = MakeBtn("Open phone", 126, 344, 108, 26, Color.FromArgb(45, 52, 64), Color.White);
+    openPhone.Click += (s, e) => onOpenPhone();
+    var copyLinks = MakeBtn("Copy links", 240, 344, 108, 26, Color.FromArgb(99, 102, 241), Color.White);
+    copyLinks.Click += (s, e) => onCopyLinks();
     Controls.Add(openWeb);
+    Controls.Add(openPhone);
+    Controls.Add(copyLinks);
 
-    var quitKeep = MakeBtn("Quit tray", 12, 180, 118, 26, Color.FromArgb(36, 40, 48), Color.FromArgb(180, 186, 196));
+    var quitKeep = MakeBtn("Quit tray", 12, 378, 164, 26, Color.FromArgb(36, 40, 48), Color.FromArgb(180, 186, 196));
     quitKeep.Click += (s, e) => onQuitKeep();
-    var quitStop = MakeBtn("Quit + Stop", 138, 180, 118, 26, Color.FromArgb(36, 40, 48), Color.FromArgb(180, 186, 196));
+    var quitStop = MakeBtn("Quit + Stop", 184, 378, 164, 26, Color.FromArgb(36, 40, 48), Color.FromArgb(180, 186, 196));
     quitStop.Click += (s, e) => onQuitStop();
     Controls.Add(quitKeep);
     Controls.Add(quitStop);
 
-    // Keep open while using folder/dialogs elsewhere — only hide on deactivate when idle click-away
-    Deactivate += (s, e) => { try { if (!ContainsFocus) Hide(); } catch {} };
+    // Don't auto-hide while selecting/copying text in the info box
+    Deactivate += (s, e) => {
+      try {
+        if (infoBox.Focused) return;
+        if (!ContainsFocus) Hide();
+      } catch {}
+    };
 
     RefreshUi(running, false, false, syncText, detailText);
   }
@@ -825,7 +995,8 @@ sealed class MiniPanel : Form {
   public void RefreshUi(bool running, bool startBusy, bool syncBusy, string syncText, string detailText) {
     if (IsDisposed) return;
     syncStatus.Text = syncText ?? "";
-    detail.Text = detailText ?? "";
+    if (!string.IsNullOrWhiteSpace(detailText))
+      infoBox.Text = detailText;
     bool busy = startBusy || syncBusy;
     if (busy) {
       status.Text = startBusy ? "Chronicum · starting…" : "Chronicum · syncing…";
@@ -834,7 +1005,6 @@ sealed class MiniPanel : Form {
       status.Text = running ? "Chronicum · ON" : "Chronicum · OFF";
       status.ForeColor = running ? Color.FromArgb(52, 211, 153) : Color.FromArgb(160, 166, 176);
     }
-    // detail already carries ports / phone URL from tray statusDetail
     btnStart.Enabled = !running && !startBusy;
     btnStop.Enabled = running && !startBusy;
     btnRestart.Enabled = !startBusy;
@@ -843,8 +1013,8 @@ sealed class MiniPanel : Form {
 
   public void ShowNearTray() {
     var screen = Screen.PrimaryScreen.WorkingArea;
-    Left = screen.Right - Width - 12;
-    Top = screen.Bottom - Height - 12;
+    Left = Math.Max(8, screen.Right - Width - 12);
+    Top = Math.Max(8, screen.Bottom - Height - 12);
     Show();
     Activate();
   }

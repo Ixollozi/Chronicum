@@ -849,7 +849,12 @@ async def create_material(
     if kind not in {EntryKind.KNOWLEDGE.value, EntryKind.TASK.value, EntryKind.RULE.value}:
         kind = EntryKind.KNOWLEDGE.value
 
-    owner = str(user_id) if user_id is not None else None
+    owner = str(user_id).strip() if user_id is not None and str(user_id).strip() else None
+    if not owner:
+        from app.config import get_settings
+
+        # Admin/tray creates must not land as orphans (Google UI hides null user_id).
+        owner = (get_settings().chronicum_default_owner_user_id or "").strip() or None
     from app.services.storage import note_content_hash, note_hash_aliases
 
     store_hash = content_hash

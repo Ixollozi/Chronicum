@@ -516,3 +516,104 @@ async def test_stale_incoming_skipped(tmp_path: Path):
         m = (await session.execute(select(Material).where(Material.id == "mat-2"))).scalars().first()
         assert m.title == "fresh local"
     await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_admin_sync_never_wipes_user_id(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Admin/auto-sync must preserve ownership — null user_id hides cards in Google UI."""
+    monkeypatch.setenv("CHRONICUM_DEFAULT_OWNER_USER_ID", "owner-default")
+    from app.config import get_settings
+
+    get_settings.cache_clear()
+
+    engine, factory = await _session_factory(tmp_path, "admin_owner.db")
+    admin = AuthContext(user_id="owner-default", is_admin=True)
+    async with factory() as session:
+        old = datetime.now(timezone.utc) - timedelta(hours=1)
+        new = datetime.now(timezone.utc)
+        session.add(
+            Material(
+                id="mat-owned",
+                title="local owned",
+                source_type="instagram",
+                user_id="user-google",
+                processing_status=ProcessingStatus.DONE.value,
+                digest="local",
+                updated_at=old,
+                created_at=old,
+            )
+        )
+        await session.commit()
+
+        # Pull newer remote payload without user_id — must keep local owner.
+        result = await apply_remote_batch(
+            session,
+            admin,
+            {
+                "materials": [
+                    {
+                        "id": "mat-owned",
+                        "title": "remote update",
+                        "source_type": "instagram",
+                        "processing_status": ProcessingStatus.DONE.value,
+                        "digest": "remote",
+                        "updated_at": new.isoformat(),
+                        "created_at": old.isoformat(),
+                    }
+                ]
+            },
+            prefer_incoming_on_tie=True,
+        )
+        assert result["materials"]["applied"] == 1
+        m = (await session.execute(select(Material).where(Material.id == "mat-owned"))).scalars().first()
+        assert m.title == "remote update"
+        assert m.user_id == "user-google"
+
+        # Brand-new material under admin with incoming user_id — stamp from payload.
+        result2 = await apply_remote_batch(
+            session,
+            admin,
+            {
+                "materials": [
+                    {
+                        "id": "mat-new",
+                        "title": "from peer",
+                        "source_type": "note",
+                        "user_id": "user-google",
+                        "processing_status": ProcessingStatus.DONE.value,
+                        "updated_at": new.isoformat(),
+                        "created_at": new.isoformat(),
+                    }
+                ]
+            },
+            prefer_incoming_on_tie=True,
+        )
+        assert result2["materials"]["applied"] == 1
+        m2 = (await session.execute(select(Material).where(Material.id == "mat-new"))).scalars().first()
+        assert m2.user_id == "user-google"
+
+        # Brand-new with no user_id — fall back to default owner (not NULL).
+        result3 = await apply_remote_batch(
+            session,
+            AuthContext(user_id=None, is_admin=True),
+            {
+                "materials": [
+                    {
+                        "id": "mat-orphan-guard",
+                        "title": "no uid",
+                        "source_type": "note",
+                        "processing_status": ProcessingStatus.QUEUED.value,
+                        "updated_at": new.isoformat(),
+                        "created_at": new.isoformat(),
+                    }
+                ]
+            },
+            prefer_incoming_on_tie=True,
+        )
+        assert result3["materials"]["applied"] == 1
+        m3 = (
+            await session.execute(select(Material).where(Material.id == "mat-orphan-guard"))
+        ).scalars().first()
+        assert m3.user_id == "owner-default"
+    await engine.dispose()
+    get_settings.cache_clear()
