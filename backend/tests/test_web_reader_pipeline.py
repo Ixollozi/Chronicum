@@ -282,7 +282,9 @@ def test_web_reader_helpers_and_agent_reach_dispatch(monkeypatch):
     assert reason == "js_spa_shell"
 
     # Verify _read_with_agent_reach_sync normalizes AgentReach WebChannel output
-    import agent_reach.runtime.dispatch as ar_dispatch
+    # agent_reach 0.1.0 (PyPI) has no runtime.dispatch / channels.web API; the reader falls back
+    # to direct Jina HTTP without it, so skip this dispatch check when the API is absent.
+    ar_dispatch = pytest.importorskip("agent_reach.runtime.dispatch")
 
     def _fake_run_action(channel: Any, action: str, params: dict[str, Any], timeout: float = 25.0):
         assert channel.name == "web"

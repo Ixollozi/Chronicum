@@ -203,7 +203,10 @@ def test_media_proxy_url_wired_into_ytdlp_and_pipelines(monkeypatch, tmp_path):
         get_settings.cache_clear()
 
 
-def test_production_hardening_disables_unsafe_flags():
+def test_production_hardening_disables_unsafe_flags(monkeypatch):
+    # An explicit ALLOW_PLACEHOLDER_SECRETS (e.g. set by CI) counts as an opt-in and is respected
+    # by design; this test checks the defaults, so isolate it from the environment.
+    monkeypatch.delenv("ALLOW_PLACEHOLDER_SECRETS", raising=False)
     prod = Settings(
         _env_file=None,
         app_env="production",

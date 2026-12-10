@@ -24,10 +24,9 @@ def main(argv: list[str] | None = None) -> None:
         return
 
     token = api_token()
-    try:
-        app = mcp.streamable_http_app(streamable_http_path=args.path)
-    except TypeError:
-        app = mcp.streamable_http_app()
+    # mcp 1.x: the path is configured on FastMCP.settings, streamable_http_app() takes no arguments.
+    mcp.settings.streamable_http_path = args.path
+    app = mcp.streamable_http_app()
 
     if hasattr(app, "add_middleware"):
         app.add_middleware(BearerAuthMiddleware, token=token)
