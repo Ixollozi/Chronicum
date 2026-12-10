@@ -2,6 +2,7 @@ import asyncio
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, Request
+from sqlalchemy.ext.asyncio import AsyncSession
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.middleware.gzip import GZipMiddleware
@@ -11,6 +12,7 @@ from app.api.deps import AuthContext, require_auth
 from app.api.routes import router as api_router
 from app.api.sync_routes import router as sync_router
 from app.config import get_settings
+from app.db import get_session
 from app.logging_setup import get_logger, setup_logging
 from app.mcp_http import build_mcp_asgi, mcp_http_enabled
 from app.middleware_access import AccessLogMiddleware
@@ -216,8 +218,23 @@ if _mcp_asgi is not None:
     app.mount("/mcp", _mcp_asgi)
 
 
+async def _ai_ready_including_pool(s, session) -> bool:
+    """`.env` key OR any enabled key in the key pool (same rule search uses)."""
+    if s.ai_ready:
+        return True
+    import asyncio
+
+    from app.services.key_pool import any_provider_ready
+
+    try:
+        # Liveness probe: never let a locked/slow DB hang it; fall back to "not ready".
+        return await asyncio.wait_for(any_provider_ready(session), timeout=2.0)
+    except Exception:
+        return False
+
+
 @app.get("/health")
-async def health() -> JSONResponse:
+async def health(session: AsyncSession = Depends(get_session)) -> JSONResponse:
     """Public liveness probe: no provider/model/usage details (those need auth)."""
     s = get_settings()
     disk = get_cached_disk_status(s)
@@ -225,7 +242,7 @@ async def health() -> JSONResponse:
         {
             "status": "ok",
             "mode": "lite" if s.is_lite else "full",
-            "ai_ready": s.ai_ready,
+            "ai_ready": await _ai_ready_including_pool(s, session),
             "web_ready": True,
             "disk_ok": disk.disk_ok,
             "media_ingest": disk.media_ingest,

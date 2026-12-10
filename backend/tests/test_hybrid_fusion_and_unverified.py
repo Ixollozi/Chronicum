@@ -85,10 +85,13 @@ async def test_long_queries_need_higher_lexical_coverage(tmp_path, monkeypatch):
         async with factory() as session:
             session.add(_note("m-pasta", "Паста", "Рецепт пасты дома без лишних слов."))
             await session.commit()
-            # 2 of 3 terms (0.67) pass; 2 of 4 terms (0.5) is below the 4+ term floor of 0.6.
-            three = await search_mod.fts_search(session, "рецепт пасты карбонара")
+            # Calibrated floors: short queries need 0.7 coverage, 4+ term queries need 0.8.
+            # 2 of 3 terms (0.67) no longer pass; all 3 terms do.
+            partial = await search_mod.fts_search(session, "рецепт пасты карбонара")
+            full = await search_mod.fts_search(session, "рецепт пасты дома")
             four = await search_mod.fts_search(session, "рецепт пасты карбонара гуанчале")
-            assert [h.material.id for h in three] == ["m-pasta"]
+            assert partial == []
+            assert [h.material.id for h in full] == ["m-pasta"]
             assert four == []
     finally:
         await engine.dispose()

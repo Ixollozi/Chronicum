@@ -55,7 +55,8 @@ def _fake_embedding(monkeypatch, vec: list[float]):
 def test_google_similarity_floor_is_configurable_and_above_junk_level():
     s = Settings()
     assert s.semantic_min_sim_google == pytest.approx(0.65)
-    assert s.semantic_min_sim_local == pytest.approx(0.24)
+    # Calibrated on the archive: unrelated local-hash cards sit at 0.25-0.27.
+    assert s.semantic_min_sim_local == pytest.approx(0.28)
     # Measured off-topic ceiling for gemini-embedding-001 on the real library was 0.558.
     assert s.semantic_min_sim_google > 0.558
 

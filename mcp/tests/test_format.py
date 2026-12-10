@@ -85,5 +85,44 @@ def test_project_material_rejects_bad_level():
 def test_taxonomy_truncates_tags():
     tags = [{"id": i, "name": f"t{i}", "status": "approved"} for i in range(250)]
     payload = taxonomy_payload([{"id": 1, "name": "AI"}], tags)
-    assert len(payload["tags"]) == 200
+    assert len(payload["tags"]) == 80  # default limit
     assert payload["tags_truncated"] is True
+    capped = taxonomy_payload([{"id": 1, "name": "AI"}], tags, limit=999)
+    assert len(capped["tags"]) == 200  # hard max
+
+
+def test_search_payload_caps_sources_and_reports_total():
+    sources = [{"id": f"m{i}", "title": f"T{i}", "summary": "s"} for i in range(9)]
+    out = search_payload({"answer": "a", "sources": sources})
+    assert len(out["sources"]) == 5
+    assert out["sources_total"] == 9
+
+
+def test_list_card_exposes_trust_level():
+    card = list_card({"id": "x", "trust_level": "review", "summary": "s"})
+    assert card["trust_level"] == "review"
+
+
+def test_taxonomy_returns_all_tags_approved_first_and_filters_by_name():
+    tags = [
+        {"id": 2, "name": "AI agents", "status": "pending"},
+        {"id": 1, "name": "AI", "status": "approved"},
+        {"id": 3, "name": "Claude", "status": "approved"},
+    ]
+    default = taxonomy_payload([], tags)
+    assert [t["name"] for t in default["tags"]] == ["AI", "Claude", "AI agents"]
+    assert default["tags_total"] == 3
+
+    approved = taxonomy_payload([], tags, status="approved")
+    assert [t["name"] for t in approved["tags"]] == ["AI", "Claude"]
+
+    by_name = taxonomy_payload([], tags, q="ai")
+    assert [t["name"] for t in by_name["tags"]] == ["AI", "AI agents"]
+
+
+def test_taxonomy_caps_output_and_reports_truncation():
+    tags = [{"id": i, "name": f"t{i:03d}", "status": "pending"} for i in range(120)]
+    out = taxonomy_payload([], tags, limit=50)
+    assert len(out["tags"]) == 50
+    assert out["tags_total"] == 120
+    assert out["tags_truncated"] is True

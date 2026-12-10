@@ -54,7 +54,8 @@ class Settings(BaseSettings):
     # Cosine floors for semantic candidates. Gemini vectors sit higher than local-hash:
     # on-topic 0.69-0.78, off-topic up to ~0.58 (measured on the real library).
     semantic_min_sim_google: float = 0.65
-    semantic_min_sim_local: float = 0.24
+    # Calibrated: unrelated local-hash cards sit at 0.25–0.27; relevant ones start at ~0.28.
+    semantic_min_sim_local: float = 0.28
     groq_vision_model: str = "meta-llama/llama-4-maverick-17b-128e-instruct"
     google_ai_api_key: str = ""
     google_ai_model: str = "gemini-flash-lite-latest"
