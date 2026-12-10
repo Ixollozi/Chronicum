@@ -4,6 +4,7 @@ from typing import Any
 
 SUMMARY_MAX = 280
 TAG_CAP = 200
+SEARCH_SOURCE_CAP = 5
 
 SUMMARY_FIELDS = (
     "id",
@@ -82,12 +83,19 @@ def list_card(item: dict[str, Any]) -> dict[str, Any]:
         "entry_kind": item.get("entry_kind") or "knowledge",
         "created_at": item.get("created_at"),
         "summary": clip(item.get("summary") or item.get("main_idea")),
+        "trust_level": item.get("trust_level"),
     }
 
 
 def search_payload(data: dict[str, Any]) -> dict[str, Any]:
-    sources = [list_card(s) for s in data.get("sources") or []]
-    return {"answer": data.get("answer") or "", "sources": sources}
+    # Server returns only cards that pass the relevance threshold; still cap what the agent sees.
+    raw = data.get("sources") or []
+    sources = [list_card(s) for s in raw[:SEARCH_SOURCE_CAP]]
+    return {
+        "answer": data.get("answer") or "",
+        "sources": sources,
+        "sources_total": len(raw),
+    }
 
 
 def project_material(detail: dict[str, Any], level: str) -> dict[str, Any]:
@@ -121,10 +129,39 @@ def project_material(detail: dict[str, Any], level: str) -> dict[str, Any]:
     return out
 
 
-def taxonomy_payload(categories: list[Any], tags: list[Any]) -> dict[str, Any]:
-    tag_list = tags[:TAG_CAP]
+TAXONOMY_DEFAULT_LIMIT = 80
+
+
+def filter_tags(tags: list[Any], *, status: str | None = None, q: str | None = None) -> list[Any]:
+    """Filter by status (None = all) and case-insensitive name substring; approved tags sort first."""
+    out = []
+    needle = (q or "").strip().lower()
+    for t in tags:
+        if not isinstance(t, dict):
+            continue
+        if status and str(t.get("status") or "").lower() != status:
+            continue
+        if needle and needle not in str(t.get("name") or "").lower():
+            continue
+        out.append(t)
+    out.sort(key=lambda t: (str(t.get("status") or "").lower() != "approved", str(t.get("name") or "").lower()))
+    return out
+
+
+def taxonomy_payload(
+    categories: list[Any],
+    tags: list[Any],
+    *,
+    status: str | None = None,
+    q: str | None = None,
+    limit: int = TAXONOMY_DEFAULT_LIMIT,
+) -> dict[str, Any]:
+    matched = filter_tags(tags, status=status, q=q)
+    cap = max(1, min(int(limit or TAXONOMY_DEFAULT_LIMIT), TAG_CAP))
     return {
         "categories": categories,
-        "tags": tag_list,
-        "tags_truncated": len(tags) > TAG_CAP,
+        "tags": matched[:cap],
+        "tags_total": len(matched),
+        "tags_truncated": len(matched) > cap,
+        "filter": {"status": status or "all", "q": q or ""},
     }

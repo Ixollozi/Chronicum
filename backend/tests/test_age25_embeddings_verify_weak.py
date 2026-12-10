@@ -389,3 +389,20 @@ async def test_answer_question_drops_weak_card_from_sources_and_prompt(monkeypat
         assert "id=good1" in prompt and "weak1" not in prompt
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_answer_system_prompt_forbids_general_knowledge(monkeypatch):
+    client = SimpleNamespace(complete_text=AsyncMock(return_value="Ответ по гайду [1]. Sources: id=good1"))
+    _patch_llm(monkeypatch, client)
+    engine, factory = await _session_factory()
+    try:
+        async with factory() as session:
+            await _seed_prompt_cards(session, weak_only=False)
+            await answer_question(session, "промпты для агента")
+        system = client.complete_text.await_args.args[0]
+        assert "ONLY from the provided excerpts" in system
+        assert "general knowledge" in system
+        assert "Do not add tools" in system
+    finally:
+        await engine.dispose()

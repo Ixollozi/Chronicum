@@ -92,6 +92,9 @@ class ChronicumClient:
     async def add_note(self, text: str) -> dict[str, Any]:
         return await self._request("POST", "/api/materials/note", json={"text": text})
 
+    async def retry_material(self, material_id: str) -> dict[str, Any]:
+        return await self._request("POST", f"/api/materials/{material_id}/retry")
+
     async def add_url(self, url: str) -> dict[str, Any]:
         return await self._request("POST", "/api/materials/url", json={"url": url})
 

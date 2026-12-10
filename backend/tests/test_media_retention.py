@@ -438,6 +438,26 @@ async def test_health_exposes_disk_ok_without_numbers_and_details_requires_auth(
     get_settings.cache_clear()
     reset_disk_guard_cache()
 
+    # /health now reads the key pool through get_session: point it at a throwaway DB, not data/.
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
+    from app.db import configure_sqlite_engine, get_session
+    from app.services.schema_migrate import ensure_schema
+
+    db_path = tmp_path / "health.db"
+    monkeypatch.setenv("DATABASE_URL", f"sqlite+aiosqlite:///{db_path}")
+    get_settings.cache_clear()
+    engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}", future=True)
+    configure_sqlite_engine(engine)
+    async with engine.begin() as conn:
+        await ensure_schema(conn)
+    factory = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
+
+    async def _test_session():
+        async with factory() as session:
+            yield session
+
+    main_mod.app.dependency_overrides[get_session] = _test_session
     try:
         transport = httpx.ASGITransport(app=main_mod.app)
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
@@ -451,6 +471,8 @@ async def test_health_exposes_disk_ok_without_numbers_and_details_requires_auth(
             r_det = await client.get("/api/health/details")
             assert r_det.status_code == 401
     finally:
+        main_mod.app.dependency_overrides.pop(get_session, None)
+        await engine.dispose()
         get_settings.cache_clear()
         reset_disk_guard_cache()
 
@@ -495,3 +517,24 @@ def test_log_rotation_respects_size_cap(tmp_path):
     _rotate_log_if_needed(lp, max_bytes=100, backups=2)
     assert (tmp_path / "media-cleanup.log.1").read_bytes() == b"y" * 200
     assert (tmp_path / "media-cleanup.log.2").read_bytes() == b"x" * 200
+
+
+@pytest.mark.asyncio
+async def test_health_ai_ready_counts_key_pool_and_fails_closed(monkeypatch):
+    from app import main as main_mod
+    from app.services import key_pool
+
+    class _S:
+        ai_ready = False
+
+    async def _pool_yes(_session):
+        return True
+
+    async def _pool_error(_session):
+        raise RuntimeError("db locked")
+
+    monkeypatch.setattr(key_pool, "any_provider_ready", _pool_yes)
+    assert await main_mod._ai_ready_including_pool(_S(), object()) is True
+
+    monkeypatch.setattr(key_pool, "any_provider_ready", _pool_error)
+    assert await main_mod._ai_ready_including_pool(_S(), object()) is False
