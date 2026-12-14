@@ -185,6 +185,26 @@ def _cursor_key(dt: datetime | None, entity_id: str) -> str:
     return f"{stamp}|{entity_id}"
 
 
+def _next_cursor_point(lists: list[tuple[list[tuple[datetime, str]], bool]]) -> str | None:
+    """Cursor that never skips rows.
+
+    Each entry is (points sorted in query order, was_truncated_by_limit).
+    If any list was truncated, the cursor must stop at the EARLIEST of the
+    truncated lists' last points: rows of other lists beyond that point were
+    not returned yet and must be fetched on the next page. Only when no list
+    was truncated may the cursor advance to the latest point seen.
+    """
+    truncated_last = [max(pts) for pts, truncated in lists if truncated and pts]
+    if truncated_last:
+        last_dt, last_id = min(truncated_last)
+    else:
+        all_pts = [p for pts, _ in lists for p in pts]
+        if not all_pts:
+            return None
+        last_dt, last_id = max(all_pts)
+    return _cursor_key(last_dt, last_id)
+
+
 def parse_cursor(cursor: str | None) -> tuple[datetime | None, str]:
     raw = (cursor or "").strip()
     if not raw:
@@ -527,21 +547,16 @@ async def collect_changes_since(
     cli_payload = [serialize_client(c) for c in clients]
     tomb_payload = [serialize_tombstone(t) for t in tombs]
 
-    cursors: list[tuple[datetime, str]] = []
-    for m in materials:
-        if m.updated_at:
-            cursors.append((_utc(m.updated_at), m.id))
-    for c in clients:
-        if c.updated_at:
-            cursors.append((_utc(c.updated_at), c.id))
-    for t in tombs:
-        if t.deleted_at:
-            cursors.append((_utc(t.deleted_at), t.entity_id))
-    next_cursor = None
-    if cursors:
-        cursors.sort(key=lambda x: (x[0], x[1]))
-        last_dt, last_id = cursors[-1]
-        next_cursor = _cursor_key(last_dt, last_id)
+    mat_pts = [(_utc(m.updated_at), m.id) for m in materials if m.updated_at]
+    cli_pts = [(_utc(c.updated_at), c.id) for c in clients if c.updated_at]
+    tomb_pts = [(_utc(t.deleted_at), t.entity_id) for t in tombs if t.deleted_at]
+    next_cursor = _next_cursor_point(
+        [
+            (mat_pts, len(materials) >= limit),
+            (cli_pts, len(clients) >= limit),
+            (tomb_pts, len(tombs) >= limit),
+        ]
+    )
 
     has_more = len(materials) >= limit or len(clients) >= limit or len(tombs) >= limit
     return {
