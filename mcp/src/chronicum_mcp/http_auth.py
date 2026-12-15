@@ -2,24 +2,27 @@ from __future__ import annotations
 
 import hmac
 import json
+import re
 from collections.abc import Callable
 
 from chronicum_mcp.config import DEFAULT_DEV_TOKEN, OPEN_TOKENS
 from chronicum_mcp.request_token import reset_request_bearer, set_request_bearer
 
+# Personal API tokens are "chr_" + secrets.token_urlsafe(32) (43 url-safe chars).
+_PAT_RE = re.compile(r"^chr_[A-Za-z0-9_\-]{32,}$")
+# Session JWTs: three base64url segments.
+_JWT_RE = re.compile(r"^[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+$")
+
 
 def _looks_like_user_credential(token: str) -> bool:
-    """Detect Chronicum personal API tokens (chr_...) or JWT session tokens.
+    """Accept only the formats Chronicum issues: personal API tokens or session JWTs.
 
-    These are forwarded to the backend API via request_token so the API validates
-    signature/hash and enforces per-user ownership. Arbitrary unknown strings are
-    rejected at the MCP gateway with 401.
+    The gateway checks the shape, the backend checks the value and the owner. Anything
+    else is rejected here with 401, without a backend round-trip.
     """
-    if token.startswith("chr_") and len(token) > 4:
+    if _PAT_RE.fullmatch(token):
         return True
-    if token.count(".") == 2 and len(token) >= 40:
-        return True
-    return False
+    return len(token) >= 40 and bool(_JWT_RE.fullmatch(token))
 
 
 class BearerAuthMiddleware:

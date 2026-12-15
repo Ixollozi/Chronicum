@@ -514,6 +514,14 @@ def _format_sources_fallback(prefix: str, hits: list[SearchHit]) -> str:
     return "\n".join(lines)
 
 
+_CITE_MARK_RE = re.compile(r"【[^】]*】")
+
+
+def clean_answer_markup(text: str) -> str:
+    """Drop model-internal citation markers such as 【3†L1-L3】; sources must be written as [n]."""
+    return _CITE_MARK_RE.sub("", text)
+
+
 async def answer_question(
     session: AsyncSession,
     question: str,
@@ -559,7 +567,8 @@ async def answer_question(
     system = (
         "You are Chronicum, a personal archive assistant. You answer ONLY from the provided excerpts. "
         "Rules: "
-        "(1) Every factual claim must be supported by an excerpt and cited as [n]. "
+        "(1) Every factual claim must be supported by an excerpt and cited as [n] (plain square brackets only; "
+        "never use other citation formats such as 【…】 or † markers). "
         "(2) Do not add tools, products, steps, code, links, numbers, names or ratings that are not "
         "written in the excerpts, even if you know them from general knowledge. "
         "(3) If the excerpts do not answer the question, say so in one sentence and stop; "
@@ -602,6 +611,8 @@ async def answer_question(
         return _format_sources_fallback("Нашёл материалы, но LLM вернул пустой ответ. Источники:", hits), [
             h.material for h in hits
         ]
+
+    answer = clean_answer_markup(answer)
 
     if "id=" not in answer.lower() and "источник" not in answer.lower() and "source" not in answer.lower():
         footer = ["", "Sources:"]

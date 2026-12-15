@@ -1,11 +1,18 @@
 from __future__ import annotations
 
+import asyncio
+import json
+from collections import OrderedDict
 from typing import Any
 
 import httpx
 
 from chronicum_mcp.config import api_token, api_url
 from chronicum_mcp.request_token import get_request_bearer
+
+_POOL_LIMIT = 16
+# Keyed by (event loop, base url, token): an AsyncClient must not be reused across loops.
+_pool: OrderedDict[tuple[int, str, str], httpx.AsyncClient] = OrderedDict()
 
 
 class ChronicumApiError(Exception):
@@ -15,18 +22,43 @@ class ChronicumApiError(Exception):
         super().__init__(f"Chronicum API {status_code}: {detail}")
 
 
+def _shared_http_client(base_url: str, token: str, timeout: float) -> httpx.AsyncClient:
+    """Reuse one connection pool per (loop, API, token) instead of opening a new one per tool call."""
+    headers: dict[str, str] = {"Accept": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        # Created outside an event loop (sync code path): no pooling possible, use a one-off client.
+        return httpx.AsyncClient(base_url=base_url, headers=headers, timeout=timeout)
+    key = (id(loop), base_url, token)
+    client = _pool.get(key)
+    if client is not None and not client.is_closed:
+        _pool.move_to_end(key)
+        return client
+    client = httpx.AsyncClient(base_url=base_url, headers=headers, timeout=timeout)
+    _pool[key] = client
+    while len(_pool) > _POOL_LIMIT:
+        _, old = _pool.popitem(last=False)
+        if not old.is_closed:
+            try:
+                loop.create_task(old.aclose())
+            except RuntimeError:
+                pass
+    return client
+
+
 class ChronicumClient:
     def __init__(self, base_url: str | None = None, token: str | None = None, timeout: float = 60.0) -> None:
         self.base_url = (base_url or api_url()).rstrip("/")
         forwarded = get_request_bearer()
         self.token = token if token is not None else (forwarded or api_token())
-        headers: dict[str, str] = {"Accept": "application/json"}
-        if self.token:
-            headers["Authorization"] = f"Bearer {self.token}"
-        self._client = httpx.AsyncClient(base_url=self.base_url, headers=headers, timeout=timeout)
+        self._client = _shared_http_client(self.base_url, self.token or "", timeout)
 
     async def aclose(self) -> None:
-        await self._client.aclose()
+        # The pool owns the connection; nothing to close per call.
+        return None
 
     async def __aenter__(self) -> ChronicumClient:
         return self
@@ -157,9 +189,10 @@ def _error_detail(response: httpx.Response) -> str:
         text = (response.text or "").strip()
         return text[:500] or response.reason_phrase
     if isinstance(payload, dict):
-        detail = payload.get("detail") or payload.get("message") or payload.get("error")
+        detail = payload.get("detail") if "detail" in payload else (payload.get("message") or payload.get("error"))
         if isinstance(detail, str):
             return detail
         if detail is not None:
-            return str(detail)
-    return str(payload)[:500]
+            # Structured errors (e.g. 409 with candidates) stay machine-readable as JSON.
+            return json.dumps(detail, ensure_ascii=False, default=str)[:2000]
+    return json.dumps(payload, ensure_ascii=False, default=str)[:2000]

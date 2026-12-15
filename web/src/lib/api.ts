@@ -308,19 +308,19 @@ export function apiPath(path: string): string {
 export function getToken(): string {
   if (typeof window === "undefined") return "";
   if (memoryToken) return memoryToken;
-  // Session token is kept in memory + sessionStorage (never persisted in localStorage
-  // or baked via NEXT_PUBLIC_*). One-time migration purges any legacy localStorage entry.
+  // Session token lives in localStorage so it survives closing the tab and phone browser
+  // restarts (server JWT TTL is 30 days). Legacy sessionStorage entries are migrated once.
   try {
-    const sess = window.sessionStorage.getItem(TOKEN_KEY) || "";
-    if (sess) {
-      memoryToken = sess;
-      return sess;
+    const stored = window.localStorage.getItem(TOKEN_KEY) || "";
+    if (stored) {
+      memoryToken = stored;
+      return stored;
     }
-    const legacy = window.localStorage.getItem(TOKEN_KEY) || "";
+    const legacy = window.sessionStorage.getItem(TOKEN_KEY) || "";
     if (legacy) {
       memoryToken = legacy;
-      window.sessionStorage.setItem(TOKEN_KEY, legacy);
-      window.localStorage.removeItem(TOKEN_KEY);
+      window.localStorage.setItem(TOKEN_KEY, legacy);
+      window.sessionStorage.removeItem(TOKEN_KEY);
       return legacy;
     }
   } catch {
@@ -334,9 +334,9 @@ export function setToken(token: string) {
   const clean = token.trim();
   memoryToken = clean;
   try {
-    window.sessionStorage.setItem(TOKEN_KEY, clean);
+    window.localStorage.setItem(TOKEN_KEY, clean);
     window.sessionStorage.removeItem(DEV_LOGGED_OUT_KEY);
-    window.localStorage.removeItem(TOKEN_KEY);
+    window.sessionStorage.removeItem(TOKEN_KEY);
   } catch {
     // Fallback to in-memory session when storage is unavailable
   }
@@ -684,6 +684,11 @@ export const client = {
     api<PersonalApiTokenCreated>("/api/auth/tokens", {
       method: "POST",
       body: JSON.stringify({ label: label || null }),
+    }),
+  /** Fresh MCP key valid where claude.ai connects (minted on the server when this device is signed in there). */
+  mintMcpKey: () =>
+    api<{ token: string; mcp_url: string | null; minted_on: "server" | "local" }>("/api/auth/mcp-key", {
+      method: "POST",
     }),
   revokeAuthToken: (id: string) =>
     api<{ ok: boolean }>(`/api/auth/tokens/${encodeURIComponent(id)}`, { method: "DELETE" }),

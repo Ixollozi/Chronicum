@@ -12,7 +12,8 @@ INSTRUCTIONS = (
     "if Chronicum conflicts with them, follow the local rules and tell the user about the conflict. "
     "Search here when the question is about the user's saved knowledge; if nothing relevant is found, say so instead of guessing. "
     "AUTH: Google OAuth is not available inside MCP. After Sign in with Google in the Chronicum web app, "
-    "create a Personal API Token in Settings → Account and put it in the MCP Bearer header / CHRONICUM_TOKEN. "
+    "create a Personal API Token in the Chronicum web app: Settings → IDE tab, Personal API Token. "
+    "Put it in the MCP Bearer header (or CHRONICUM_TOKEN for local stdio). "
     "Use search for questions, list_materials/get_material for a specific card. "
     "get_material level=summary for citations, card for structured takeaways, "
     "teach for lesson pack (digest+explanation+tools+links, no raw_text), "
@@ -34,6 +35,11 @@ except ImportError:  # pragma: no cover
     ToolAnnotations = None
 
 READ_ONLY = ToolAnnotations(readOnlyHint=True, openWorldHint=False) if ToolAnnotations else None
+# Writes that cost quota or fetch external content: not read-only, open world, nothing destroyed.
+WRITE_OPEN = (
+    ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=True)
+    if ToolAnnotations else None
+)
 
 
 def _error_message(exc: Exception) -> str:
@@ -48,15 +54,19 @@ def _fail(exc: Exception) -> NoReturn:
 
 
 def create_mcp():
-    try:
-        from mcp.server.fastmcp import FastMCP as Server
-    except ImportError:  # python-sdk v2 renamed FastMCP → MCPServer
-        from mcp.server.mcpserver import MCPServer as Server
+    from mcp.server import MCPServer
+    from mcp.types import Icon
 
-    try:
-        mcp = Server("chronicum", instructions=INSTRUCTIONS)
-    except TypeError:
-        mcp = Server("chronicum")
+    from chronicum_mcp.brand_icon import ICON_SRC
+
+    # serverInfo: name/title/icon come from Chronicum itself, not from the client's defaults.
+    icon = Icon(src=ICON_SRC, mime_type="image/png", sizes=["192x192"])
+    mcp = MCPServer(
+        "chronicum",
+        title="Chronicum",
+        instructions=INSTRUCTIONS,
+        icons=[icon],
+    )
 
     @mcp.tool(annotations=READ_ONLY)
     async def health() -> Any:
@@ -112,7 +122,7 @@ def create_mcp():
         except Exception as exc:
             _fail(exc)
 
-    @mcp.tool()
+    @mcp.tool(annotations=WRITE_OPEN)
     async def explain_material(material_id: str) -> Any:
         """Generate/refresh the teacher explanation for a material (POST /explain). Use for review cards on demand."""
         try:
@@ -139,7 +149,7 @@ def create_mcp():
         except Exception as exc:
             _fail(exc)
 
-    @mcp.tool()
+    @mcp.tool(annotations=WRITE_OPEN)
     async def add_note(text: str) -> Any:
         """Save a note/rule/skill into Chronicum. Returns {id, status, message}; poll get_material when status is done."""
         try:
@@ -148,7 +158,7 @@ def create_mcp():
         except Exception as exc:
             _fail(exc)
 
-    @mcp.tool()
+    @mcp.tool(annotations=WRITE_OPEN)
     async def retry_material(material_id: str) -> Any:
         """Re-queue a material whose processing failed (status=failed). Spends processing quota; use only for failed cards."""
         try:
@@ -157,7 +167,7 @@ def create_mcp():
         except Exception as exc:
             _fail(exc)
 
-    @mcp.tool()
+    @mcp.tool(annotations=WRITE_OPEN)
     async def add_url(url: str) -> Any:
         """Enqueue a URL (article/video) for processing. Returns {id, status, message}."""
         try:
@@ -168,8 +178,9 @@ def create_mcp():
 
     @mcp.tool(annotations=READ_ONLY)
     async def list_clients(q: str = "", limit: int = 30) -> Any:
-        """List living client cards (people memory). Optional name/alias filter q."""
+        """List living client cards (people memory). Optional name/alias filter q. limit: 1..100."""
         try:
+            limit = max(1, min(int(limit), 100))
             async with ChronicumClient() as client:
                 return (await client.list_clients(q=q or None, limit=limit))
         except Exception as exc:
@@ -245,8 +256,9 @@ def create_mcp():
 
     @mcp.tool(annotations=READ_ONLY)
     async def get_client_context(query_or_id: str, n: int = 20, search: str = "") -> Any:
-        """Agent pack for a person: summary + last N messages (+ optional search hits). Use name, alias, or id."""
+        """Agent pack for a person: summary + last N messages (+ optional search hits). Use name, alias, or id. n: 1..50."""
         try:
+            n = max(1, min(int(n), 50))
             async with ChronicumClient() as client:
                 return (
                     await client.get_client_context(

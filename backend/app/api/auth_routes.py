@@ -356,13 +356,33 @@ async def password_login(
     session: AsyncSession = Depends(get_session),
 ):
     settings = get_settings()
-    _user, token = await auth_svc.login_password_user(
+    from app.services import server_account
+
+    # Local install with a server: the account comes from the server (same user id everywhere).
+    outcome = await server_account.login_via_server(
         session,
         username=body.username,
         password=body.password,
-        client_ip=_client_ip(request),
         settings=settings,
+        proxied=bool(request.headers.get(server_account.PROXY_HEADER)),
     )
+    if outcome.token:
+        return SessionTokenOut(token=outcome.token)
+    if outcome.error is not None and outcome.error.status_code == 429:
+        raise outcome.error
+    try:
+        _user, token = await auth_svc.login_password_user(
+            session,
+            username=body.username,
+            password=body.password,
+            client_ip=_client_ip(request),
+            settings=settings,
+        )
+    except auth_svc.AuthError:
+        # Server refused and there is no matching local account either: report the server's answer.
+        if outcome.error is not None:
+            raise outcome.error from None
+        raise
     return SessionTokenOut(token=token)
 
 
@@ -486,6 +506,35 @@ async def create_token(
         last_used_at=None,
         token=raw,
     )
+
+
+class McpKeyOut(BaseModel):
+    token: str
+    # Server MCP URL when the key was minted there; None = this instance's own /mcp.
+    mcp_url: str | None = None
+    minted_on: str
+
+
+@router.post("/mcp-key", response_model=McpKeyOut)
+async def mint_mcp_key(
+    auth: AuthContext = Depends(require_auth),
+    session: AsyncSession = Depends(get_session),
+):
+    """One click: a fresh MCP key valid where claude.ai connects (the server)."""
+    if not auth.user_id:
+        raise HTTPException(400, "Sign in to create an MCP key")
+    from app.services import server_account
+    from app.services import sync as sync_svc
+
+    settings = get_settings()
+    sess = sync_svc.load_remote_session()
+    if sess and not settings.is_production:
+        raw = await server_account.mint_server_mcp_key(sess)
+        log.info("mcp_key_minted", user_id=auth.user_id, where="server")
+        return McpKeyOut(token=raw, mcp_url=f"{sess['server']}/mcp", minted_on="server")
+    row, raw = await auth_svc.create_api_token(session, auth.user_id, label=server_account.MCP_KEY_LABEL)
+    log.info("mcp_key_minted", user_id=auth.user_id, token_id=row.id, where="local")
+    return McpKeyOut(token=raw, minted_on="local")
 
 
 @router.delete("/tokens/{token_id}")

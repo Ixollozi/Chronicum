@@ -193,7 +193,7 @@ async def test_bearer_middleware_forwards_personal_token():
     scope = {
         "type": "http",
         "method": "POST",
-        "headers": [(b"authorization", b"Bearer chr_personal_token")],
+        "headers": [(b"authorization", b"Bearer chr_0000000000000000000000000000000000000000000")],
         "path": "/mcp",
     }
     await app(scope, receive, send)

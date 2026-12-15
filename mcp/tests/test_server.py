@@ -53,10 +53,10 @@ async def test_read_tools_are_marked_read_only_and_writers_are_not():
                "append_client_message", "refresh_client_summary", "explain_material"}
     for name in read_only:
         ann = tools[name].annotations
-        assert ann is not None and ann.readOnlyHint is True, name
+        assert ann is not None and ann.read_only_hint is True, name
     for name in writers:
         ann = tools[name].annotations
-        assert ann is None or not ann.readOnlyHint, name
+        assert ann is None or not ann.read_only_hint, name
 
 
 @pytest.mark.asyncio
@@ -65,4 +65,4 @@ async def test_retry_material_is_a_write_tool():
     tools = {t.name: t for t in await mcp.list_tools()}
     assert "retry_material" in tools
     ann = tools["retry_material"].annotations
-    assert ann is None or not ann.readOnlyHint
+    assert ann is None or not ann.read_only_hint

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -819,18 +820,103 @@ async def get_peer_state(session: AsyncSession, peer_id: str) -> SyncPeerState:
     return row
 
 
+_SESSION_FILE = ".sync_session.json"
+_catch_up_task: asyncio.Task | None = None
+
+
+def _session_path() -> Path:
+    return resolve_storage_root() / _SESSION_FILE
+
+
+def load_remote_session() -> dict[str, str] | None:
+    """Server sign-in saved on this device: server, token, username, user_id. Not stored in the DB."""
+    path = _session_path()
+    try:
+        if not path.is_file():
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(data, dict) or not data.get("token") or not data.get("server"):
+        return None
+    return {
+        "server": str(data["server"]).rstrip("/"),
+        "token": str(data["token"]),
+        "username": str(data.get("username") or ""),
+        "user_id": str(data.get("user_id") or ""),
+    }
+
+
+def save_remote_session(server: str, token: str, username: str, *, user_id: str | None = None) -> None:
+    ensure_storage()
+    _session_path().write_text(
+        json.dumps(
+            {"server": server.rstrip("/"), "token": token, "username": username, "user_id": user_id or ""}
+        ),
+        encoding="utf-8",
+    )
+
+
+def session_user_id() -> str | None:
+    """Server account id this device is signed in as (owner for local creates)."""
+    sess = load_remote_session()
+    return (sess or {}).get("user_id") or None
+
+
+def clear_remote_session() -> None:
+    try:
+        _session_path().unlink()
+    except FileNotFoundError:
+        pass
+
+
 def remote_configured() -> bool:
+    if load_remote_session():
+        return True
     s = get_settings()
     return bool((s.chronicum_sync_remote_url or "").strip() and (s.chronicum_sync_token or "").strip())
 
 
 def _remote_base() -> str:
+    sess = load_remote_session()
+    if sess:
+        return sess["server"]
     return (get_settings().chronicum_sync_remote_url or "").rstrip("/")
 
 
 def _remote_headers() -> dict[str, str]:
-    tok = (get_settings().chronicum_sync_token or "").strip()
+    sess = load_remote_session()
+    tok = sess["token"] if sess else (get_settings().chronicum_sync_token or "").strip()
     return {"Authorization": f"Bearer {tok}", "Content-Type": "application/json"}
+
+
+def _drop_expired_session(status_code: int) -> None:
+    """Server rejected the saved sign-in (expired/revoked): forget it; next login restores sync."""
+    if status_code == 401 and load_remote_session():
+        clear_remote_session()
+        log.warning("sync_session_expired", hint="sign in again on this device")
+
+
+async def sync_until_caught_up(max_rounds: int = 50) -> dict[str, Any] | None:
+    """Repeat capped sync runs until the pull has no more pages (first load on a new device)."""
+    last: dict[str, Any] | None = None
+    for _ in range(max_rounds):
+        last = await run_auto_sync_once()
+        if not last or not last.get("ok"):
+            break
+        if int((last.get("pull") or {}).get("pages") or 0) < _MAX_SYNC_PAGES:
+            break
+    return last
+
+
+def start_catch_up() -> asyncio.Task:
+    """Run the first full pull in the background so the login request returns at once."""
+    global _catch_up_task
+    if _catch_up_task is None or _catch_up_task.done():
+        _catch_up_task = asyncio.get_running_loop().create_task(
+            sync_until_caught_up(), name="chronicum-login-catch-up"
+        )
+    return _catch_up_task
 
 
 async def read_material_bytes(session: AsyncSession, material_id: str, auth: AuthContext) -> tuple[bytes, str]:
@@ -997,6 +1083,7 @@ async def run_sync(session: AsyncSession, auth: AuthContext) -> dict[str, Any]:
             if pull_cursor:
                 params["since"] = pull_cursor
             resp = await client.get(f"{base}/api/sync/pull", headers=headers, params=params)
+            _drop_expired_session(resp.status_code)
             resp.raise_for_status()
             batch = resp.json()
             pull_stats["pages"] += 1
@@ -1031,6 +1118,7 @@ async def run_sync(session: AsyncSession, auth: AuthContext) -> dict[str, Any]:
                 "tombstones": page_tombs,
             }
             push_resp = await client.post(f"{base}/api/sync/push", headers=headers, json=push_body)
+            _drop_expired_session(push_resp.status_code)
             push_resp.raise_for_status()
             push_result = push_resp.json()
             _merge_counts(push_agg, push_result)
@@ -1083,7 +1171,7 @@ async def run_auto_sync_once() -> dict[str, Any] | None:
         from app.db import SessionLocal
 
         async with SessionLocal() as session:
-            default_owner = (s.chronicum_default_owner_user_id or "").strip() or None
+            default_owner = session_user_id() or (s.chronicum_default_owner_user_id or "").strip() or None
             # Admin sees all; attached user_id is stamp fallback only (never wipe owners).
             auth = AuthContext(user_id=default_owner, is_admin=True)
             try:
@@ -1150,6 +1238,8 @@ async def sync_status(session: AsyncSession) -> dict[str, Any]:
         "dirty": _dirty,
         "busy": sync_busy(),
         "remote_url": peer_id or None,
+        "signed_in": bool(load_remote_session()),
+        "account": (load_remote_session() or {}).get("username") or None,
         "device_id": device_id(),
         "last_pull_cursor": peer.last_pull_cursor if peer else None,
         "last_push_cursor": getattr(peer, "last_push_cursor", None) if peer else None,

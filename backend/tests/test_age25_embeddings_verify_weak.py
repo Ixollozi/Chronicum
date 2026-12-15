@@ -406,3 +406,10 @@ async def test_answer_system_prompt_forbids_general_knowledge(monkeypatch):
         assert "Do not add tools" in system
     finally:
         await engine.dispose()
+
+
+def test_clean_answer_markup_strips_model_citation_marks():
+    from app.search import clean_answer_markup
+
+    dirty = "Шаг 1 — поиск в Google【3†L1-L3】 и Pimeyes【1†L2-L3】【3†L4-L5】 [1]."
+    assert clean_answer_markup(dirty) == "Шаг 1 — поиск в Google и Pimeyes [1]."

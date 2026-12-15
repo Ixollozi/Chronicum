@@ -200,6 +200,8 @@ export default function SettingsPage() {
   const [mcpTokens, setMcpTokens] = useState<PersonalApiToken[]>([]);
   const [tokenLabel, setTokenLabel] = useState("Cursor MCP");
   const [freshToken, setFreshToken] = useState<string | null>(null);
+  const [mcpKeyBusy, setMcpKeyBusy] = useState(false);
+  const [mcpKeyUrl, setMcpKeyUrl] = useState<string | null>(null);
   const [health, setHealth] = useState<{
     status: string;
     mode: string;
@@ -308,6 +310,28 @@ export default function SettingsPage() {
     window.setTimeout(() => setCopied(null), 1600);
   }
 
+  /** One click: mint a fresh MCP key (on the server when signed in there) and copy it. */
+  async function copyMcpKey() {
+    setMcpKeyBusy(true);
+    setError(null);
+    try {
+      const out = await client.mintMcpKey();
+      setMcpKeyUrl(out.mcp_url);
+      if (out.minted_on === "local") setFreshToken(out.token);
+      try {
+        await copyText("mcp-key", out.token);
+      } catch {
+        // Clipboard refused (no focus / permission): show it once so it can be copied by hand.
+        window.prompt("Скопируй ключ MCP (показывается один раз):", out.token);
+      }
+      setMcpTokens(await client.listAuthTokens().catch(() => mcpTokens));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Не удалось создать ключ MCP");
+    } finally {
+      setMcpKeyBusy(false);
+    }
+  }
+
   async function patchMode(body: Partial<AppSettings>) {
     setError(null);
     try {
@@ -379,7 +403,9 @@ export default function SettingsPage() {
     }
   }
 
-  const mcpBearer = freshToken || getToken();
+  // Only a personal token goes into IDE configs. The browser session JWT is never copied into files.
+  const hasPat = Boolean(freshToken);
+  const mcpBearer = freshToken ?? "";
 
   const lede =
     tab === "context"
@@ -468,6 +494,17 @@ export default function SettingsPage() {
                 </p>
               </div>
               <div className="settings-account-actions">
+                {me.id ? (
+                  <button
+                    type="button"
+                    className="settings-btn primary"
+                    disabled={mcpKeyBusy}
+                    title="Создаёт новый ключ и копирует его. Вставь в claude.ai → Connectors → Authorization: Bearer <ключ>"
+                    onClick={() => void copyMcpKey()}
+                  >
+                    {mcpKeyBusy ? "Создаю…" : copied === "mcp-key" ? "Ключ скопирован" : "Скопировать ключ MCP"}
+                  </button>
+                ) : null}
                 <button
                   type="button"
                   className="settings-btn"
@@ -1435,22 +1472,27 @@ export default function SettingsPage() {
 
           <p className="settings-field-help mb-3">
             В кнопках ниже —{" "}
-            {freshToken ? "свежий PAT" : mcpTokens.length > 0 ? "сессия Google (лучше создай PAT)" : "сессия"}.
+            {freshToken ? "свежий PAT" : "нужен PAT: создай токен выше"}.
             Для Cursor надёжнее Personal API Token сверху.
           </p>
           <div className="settings-ide-actions">
-            <a className="settings-btn primary" href={cursorMcpInstallLink(mcpBearer)}>
+            <a className="settings-btn primary" href={hasPat ? cursorMcpInstallLink(mcpBearer) : undefined} aria-disabled={!hasPat}>
               Добавить в Cursor
             </a>
-            <a className="settings-btn primary" href={vscodeMcpInstallLink(mcpBearer)}>
+            <a className="settings-btn primary" href={hasPat ? vscodeMcpInstallLink(mcpBearer) : undefined} aria-disabled={!hasPat}>
               Добавить в VS Code
             </a>
-            <a className="settings-btn" href={vscodeMcpInstallLink(mcpBearer, apiOrigin(), "vscode-insiders")}>
+            <a className="settings-btn" href={hasPat ? vscodeMcpInstallLink(mcpBearer, apiOrigin(), "vscode-insiders") : undefined} aria-disabled={!hasPat}>
               VS Code Insiders
             </a>
           </div>
           <p className="settings-field-help mt-3">
             Эти три кнопки открывают IDE. Нужно подтвердить диалог. API должен быть запущен.
+          </p>
+          <p className="settings-field-help mt-2">
+            Для claude.ai: в Customize → Connectors → Add custom connector укажи URL{" "}
+            <span className="settings-key-mono">{mcpKeyUrl ?? mcpHttpUrl()}</span>, выбери «No sign-in» и добавь заголовок
+            Authorization: Bearer &lt;ключ&gt;. Кнопка «Ключ для claude.ai» создаёт новый ключ и копирует его.
           </p>
 
           <div className="settings-ide-actions">
@@ -1464,6 +1506,7 @@ export default function SettingsPage() {
             <button
               type="button"
               className="settings-btn"
+              disabled={!hasPat}
               onClick={() => copyText("claude", claudeDesktopSnippet(mcpBearer))}
             >
               {copied === "claude" ? "JSON скопирован" : "Claude Desktop"}
@@ -1471,6 +1514,7 @@ export default function SettingsPage() {
             <button
               type="button"
               className="settings-btn"
+              disabled={!hasPat}
               onClick={() => copyText("code", claudeCodeCommand(mcpBearer))}
             >
               {copied === "code" ? "Команда скопирована" : "Claude Code CLI"}
@@ -1478,6 +1522,16 @@ export default function SettingsPage() {
             <button
               type="button"
               className="settings-btn"
+              disabled={!me?.id || mcpKeyBusy}
+              title="Создаёт новый ключ и копирует его (claude.ai → Connectors)"
+              onClick={() => void copyMcpKey()}
+            >
+              {mcpKeyBusy ? "Создаю…" : copied === "mcp-key" ? "Ключ скопирован" : "Ключ для claude.ai"}
+            </button>
+            <button
+              type="button"
+              className="settings-btn"
+              disabled={!hasPat}
               onClick={() => copyText("windsurf", windsurfSnippet(mcpBearer))}
             >
               {copied === "windsurf" ? "JSON скопирован" : "Windsurf"}
@@ -1485,6 +1539,7 @@ export default function SettingsPage() {
             <button
               type="button"
               className="settings-btn"
+              disabled={!hasPat}
               onClick={() => copyText("vscodejson", vscodeMcpJsonSnippet(mcpBearer))}
             >
               {copied === "vscodejson" ? "JSON скопирован" : "VS Code mcp.json"}

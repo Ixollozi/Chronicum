@@ -20,6 +20,7 @@ class SyncPushBody(BaseModel):
     tombstones: list[dict] = Field(default_factory=list)
 
 
+
 @router.get("/status")
 async def sync_status(
     session: AsyncSession = Depends(get_session),

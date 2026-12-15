@@ -98,6 +98,24 @@ def search_payload(data: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+MCP_SAFE = "mcp_safe"
+
+# Fields that carry the teaching content. They are withheld unless trust_level is mcp_safe.
+TEACH_GATED_FIELDS = ("digest", "detailed_explanation", "tools", "links", "key_moments", "code_blocks")
+
+
+def trust_allows_teach(detail: dict[str, Any]) -> bool:
+    return (detail.get("trust_level") or "") == MCP_SAFE
+
+
+def _trust_warning(detail: dict[str, Any]) -> str:
+    level = detail.get("trust_level") or "unknown"
+    return (
+        f"trust_level={level}: this material is not verified for teaching. "
+        "Warn the user, do not present it as checked, and do not invent missing links or tools."
+    )
+
+
 def project_material(detail: dict[str, Any], level: str) -> dict[str, Any]:
     level = (level or "card").lower().strip()
     if level not in {"summary", "card", "teach", "full"}:
@@ -107,11 +125,19 @@ def project_material(detail: dict[str, Any], level: str) -> dict[str, Any]:
         out = {k: detail.get(k) for k in TEACH_FIELDS}
         out["summary"] = clip(out.get("summary"), 600)
         out["main_idea"] = clip(out.get("main_idea"), 600)
+        if not trust_allows_teach(detail):
+            # Enforced here, not only in the instructions: the model never gets the teaching body.
+            for key in TEACH_GATED_FIELDS:
+                out.pop(key, None)
+            out["teach_blocked"] = True
+            out["warning"] = _trust_warning(detail)
         return out
 
     out: dict[str, Any] = {k: detail.get(k) for k in SUMMARY_FIELDS}
     out["summary"] = clip(out.get("summary"), 600 if level != "summary" else SUMMARY_MAX)
     out["main_idea"] = clip(out.get("main_idea"), 600 if level != "summary" else SUMMARY_MAX)
+    if not trust_allows_teach(detail):
+        out["trust_warning"] = _trust_warning(detail)
 
     if level == "summary":
         return out

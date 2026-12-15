@@ -40,7 +40,10 @@ def resolve_stamp_user_id(
         uid = (str(candidate).strip() if candidate is not None else "") or None
         if uid:
             return uid
-    default = (get_settings().chronicum_default_owner_user_id or "").strip() or None
+    # Signed in through the server: that account owns local creates (env default is legacy).
+    from app.services.sync import session_user_id
+
+    default = session_user_id() or (get_settings().chronicum_default_owner_user_id or "").strip() or None
     if default:
         return default
     if auth is not None and auth.user_id:

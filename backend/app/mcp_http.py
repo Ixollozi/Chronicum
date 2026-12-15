@@ -197,11 +197,9 @@ def build_mcp_asgi(*, force_rebuild: bool = False) -> tuple[Any, Any] | tuple[No
         set_runtime_token(token)
         mcp = create_mcp()
         security_settings = build_mcp_transport_security(settings)
-        # mcp 1.x: path and transport security are configured on FastMCP.settings;
-        # streamable_http_app() takes no arguments. Mounted at /mcp, so the inner path is "/".
-        mcp.settings.streamable_http_path = "/"
-        mcp.settings.transport_security = security_settings
-        app = mcp.streamable_http_app()
+        # mcp 2.x: path and transport security are passed to streamable_http_app().
+        # Mounted at /mcp, so the inner path is "/".
+        app = mcp.streamable_http_app(streamable_http_path="/", transport_security=security_settings)
         if hasattr(app, "add_middleware"):
             app.add_middleware(
                 BearerAuthMiddleware,
