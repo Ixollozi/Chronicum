@@ -969,6 +969,10 @@ async def lookup_api_token(session: AsyncSession, raw: str) -> tuple[User, UserA
     if last_used is None or (now - last_used) >= LAST_USED_TOUCH_INTERVAL:
         token.last_used_at = now
         try:
+            # Bookkeeping only: never make a read request wait ~30 s behind a processing write.
+            from app.db import flush_with_short_lock_wait
+
+            await flush_with_short_lock_wait(session)
             await session.commit()
         except OperationalError:
             await session.rollback()

@@ -24,10 +24,17 @@ def _offline_dns_and_no_rate_limit(monkeypatch: pytest.MonkeyPatch):
     from app.security_middleware import reset_rate_limits
     from app.services.auth import reset_auth_rate_limits
 
+    from app.pipelines.youtube import reset_browser_cookies_pause
+    from app.search.embeddings import reset_google_embed_pause
+
     monkeypatch.setattr(net_safety, "resolve_host", lambda host, port: {_FAKE_PUBLIC_IP})
     monkeypatch.setenv("RATE_LIMIT_ENABLED", "false")
     reset_rate_limits()
     reset_auth_rate_limits()
+    reset_google_embed_pause()
+    reset_browser_cookies_pause()
     yield
     reset_rate_limits()
     reset_auth_rate_limits()
+    reset_google_embed_pause()
+    reset_browser_cookies_pause()

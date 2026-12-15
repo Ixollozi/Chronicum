@@ -396,6 +396,11 @@ async def _commit_isolated(session: AsyncSession, fn) -> None:
     async_bind = bind if isinstance(bind, AsyncEngine) else AsyncEngine(bind)
     async with AsyncSession(async_bind, expire_on_commit=False) as iso:
         await fn(iso)
+        if is_sqlite:
+            # Key stamps are bookkeeping: give up in 250 ms if processing holds the lock.
+            from app.db import flush_with_short_lock_wait
+
+            await flush_with_short_lock_wait(iso)
         await iso.commit()
 
 

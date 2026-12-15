@@ -245,7 +245,7 @@ def _fetch_youtube_captions_sync(
     }
     if cookies and Path(cookies).exists():
         opts["cookiefile"] = cookies
-    elif cookies_from_browser:
+    elif cookies_from_browser and browser_cookies_usable():
         opts["cookiesfrombrowser"] = (cookies_from_browser,)
     if proxy:
         opts["proxy"] = proxy
@@ -408,6 +408,31 @@ class _YtDlpLogger:
         log.debug("ytdlp_err", msg=str(msg)[:300])
 
 
+# Browser cookie DB locked/unreadable (Chrome open): skip it for a while instead of failing
+# and retrying on every single download.
+_BROWSER_COOKIES_PAUSE_SEC = 3600.0
+_browser_cookies_paused_until = 0.0
+
+
+def browser_cookies_usable() -> bool:
+    import time
+
+    return time.monotonic() >= _browser_cookies_paused_until
+
+
+def _pause_browser_cookies(reason: str) -> None:
+    import time
+
+    global _browser_cookies_paused_until
+    _browser_cookies_paused_until = time.monotonic() + _BROWSER_COOKIES_PAUSE_SEC
+    log.warning("ytdlp_browser_cookies_paused", seconds=int(_BROWSER_COOKIES_PAUSE_SEC), error=reason[:200])
+
+
+def reset_browser_cookies_pause() -> None:
+    global _browser_cookies_paused_until
+    _browser_cookies_paused_until = 0.0
+
+
 def _ytdlp_opts(
     out_dir: Path,
     *,
@@ -442,7 +467,7 @@ def _ytdlp_opts(
         opts["ignoreerrors"] = True
     if cookies and Path(cookies).exists():
         opts["cookiefile"] = cookies
-    elif cookies_from_browser:
+    elif cookies_from_browser and browser_cookies_usable():
         opts["cookiesfrombrowser"] = (cookies_from_browser,)
     if proxy:
         opts["proxy"] = proxy
@@ -471,6 +496,7 @@ def _ytdlp_run(url: str, opts: dict, *, download: bool = True):
         # Chrome profile locked / cookie DB unreadable → drop browser cookies and retry
         if opts.get("cookiesfrombrowser") and _cookie_lock_error(msg):
             log.warning("ytdlp_cookie_lock_retry_without_browser", error=msg[:200])
+            _pause_browser_cookies(msg)
             fallback = dict(opts)
             fallback.pop("cookiesfrombrowser", None)
             try:
@@ -539,6 +565,7 @@ def _ytdlp_bundle(
     except Exception as exc:
         if cookies_from_browser and _cookie_lock_error(str(exc)):
             log.warning("ytdlp_bundle_cookie_lock_degrade", error=str(exc)[:200])
+            _pause_browser_cookies(str(exc))
             opts = _ytdlp_opts(
                 out_dir,
                 cookies=cookies,

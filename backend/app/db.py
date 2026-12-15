@@ -60,6 +60,30 @@ async def get_session() -> AsyncGenerator[AsyncSession, None]:
         yield session
 
 
+SQLITE_BUSY_TIMEOUT_MS = 30000
+
+
+async def flush_with_short_lock_wait(session: AsyncSession, ms: int = 250) -> None:
+    """Flush pending writes, waiting at most `ms` for SQLite's write lock.
+
+    For best-effort bookkeeping (token/key "last used" stamps): if processing holds the
+    lock, give up fast (OperationalError) instead of stalling the request ~30 s.
+    The normal busy timeout is restored on the same raw connection afterwards.
+    """
+    bind = session.get_bind()
+    if getattr(getattr(bind, "dialect", None), "name", "") != "sqlite":
+        await session.flush()
+        return
+    conn = await session.connection()
+    raw = await conn.get_raw_connection()
+    driver = raw.driver_connection
+    await driver.execute(f"PRAGMA busy_timeout={max(0, int(ms))}")
+    try:
+        await session.flush()
+    finally:
+        await driver.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
+
+
 DEFAULT_CATEGORIES = [
     "AI",
     "\u041c\u0430\u0440\u043a\u0435\u0442\u0438\u043d\u0433",  # Маркетинг

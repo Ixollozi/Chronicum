@@ -184,6 +184,42 @@ async def _google_embed_chunk(
     return [float(x) for x in values]
 
 
+# Circuit breaker: key fingerprint -> monotonic deadline until which Google embeddings are skipped.
+_google_paused_until: dict[str, float] = {}
+
+
+def _key_fingerprint(api_key: str) -> str:
+    import hashlib
+
+    return hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16]
+
+
+def google_embed_pause_remaining(api_key: str) -> float:
+    """Seconds left before this key is tried again after a 401/403/429 (0 = usable)."""
+    import time
+
+    until = _google_paused_until.get(_key_fingerprint(api_key or ""), 0.0)
+    return max(0.0, until - time.monotonic())
+
+
+def _pause_google_embed(api_key: str, status: int | None) -> None:
+    import time
+
+    from app.config import get_settings
+
+    base = max(0, int(getattr(get_settings(), "google_embed_cooldown_sec", 600) or 0))
+    if not base or status not in (401, 403, 429):
+        return
+    # A rejected key will not fix itself in minutes; a quota window usually does.
+    seconds = base * 6 if status in (401, 403) else base
+    _google_paused_until[_key_fingerprint(api_key)] = time.monotonic() + seconds
+    log.warning("google_embed_paused", status=status, seconds=seconds)
+
+
+def reset_google_embed_pause() -> None:
+    _google_paused_until.clear()
+
+
 async def google_embed_text(
     text: str,
     *,
@@ -196,6 +232,9 @@ async def google_embed_text(
     """Request a dense embedding vector from Gemini's embedContent REST API (chunks long texts)."""
     cleaned = (text or "").strip()
     if not cleaned or not api_key:
+        return None
+    if google_embed_pause_remaining(api_key) > 0:
+        # Key recently rejected / rate-limited: callers fall back to local vectors without a round trip.
         return None
     model_name = model.removeprefix("models/")
     try:
@@ -231,6 +270,7 @@ async def google_embed_text(
             model=model_name,
             error=f"http_{status}" if status else type(exc).__name__,
         )
+        _pause_google_embed(api_key, status)
         return None
 
 

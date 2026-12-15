@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import re
 from dataclasses import dataclass
 
@@ -593,14 +594,27 @@ async def answer_question(
             h.material for h in hits
         ]
 
+    budget = float(getattr(settings, "search_llm_timeout_sec", 8.0) or 0)
     try:
         async def _ask(client: LLMClient) -> str:
             return await client.complete_text(system, user)
 
         with llm_user_scope(user_id if scope_user else None):
-            answer = await with_llm_fallback(session, _ask)
+            call = with_llm_fallback(session, _ask)
+            # Rate-limited keys make the fallback wait and retry for ~40 s: the user
+            # gets the sources right away instead of staring at a spinner.
+            answer = await (asyncio.wait_for(call, timeout=budget) if budget > 0 else call)
     except QuotaExceededError:
         raise
+    except asyncio.TimeoutError:
+        log.warning("search_llm_timeout", timeout_sec=budget, hits=len(hits))
+        try:
+            await session.rollback()
+        except Exception:
+            pass
+        return _format_sources_fallback("Нашёл материалы, но AI-ответ не успел. Источники:", hits), [
+            h.material for h in hits
+        ]
     except Exception as e:
         log.exception("search_llm_failed", error=str(e))
         return _format_sources_fallback("Нашёл материалы, но LLM недоступен. Источники:", hits), [

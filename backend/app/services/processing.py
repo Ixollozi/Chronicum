@@ -1236,6 +1236,11 @@ async def process_material(session: AsyncSession, material_id: str, *, force_ful
         nonlocal material
         try:
             material.processing_stage = step
+            # A progress label is cosmetic: skip it fast instead of stalling the job ~30 s
+            # when another writer holds SQLite's lock.
+            from app.db import flush_with_short_lock_wait
+
+            await flush_with_short_lock_wait(session, ms=500)
             await session.commit()
         except OperationalError as exc:
             if "locked" not in str(exc).lower():

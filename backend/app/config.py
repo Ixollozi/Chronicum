@@ -59,6 +59,10 @@ class Settings(BaseSettings):
     groq_vision_model: str = "meta-llama/llama-4-maverick-17b-128e-instruct"
     google_ai_api_key: str = ""
     google_ai_model: str = "gemini-flash-lite-latest"
+    # Search: max seconds to wait for the AI answer before returning the sources alone (0 = no limit).
+    search_llm_timeout_sec: float = 8.0
+    # After Google embeddings answer 401/429, skip them for this long (local fallback meanwhile).
+    google_embed_cooldown_sec: int = 600
 
     video_preview_threshold_min: int = 10
     video_full_score_threshold: int = 6
