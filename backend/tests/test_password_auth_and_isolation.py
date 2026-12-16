@@ -1378,11 +1378,23 @@ async def test_dev_auto_login_default_off_and_guarded_by_env_and_ip(monkeypatch,
             ids = [m["id"] for m in body["items"]]
             assert ids == ["m-dev-owner"]
 
-            # LAN RFC1918 X-Forwarded-For is allowed
+            # Other LAN devices are refused by default: anyone on the Wi-Fi would become the owner
+            for lan_ip in ("192.168.68.110", "10.0.1.5", "172.16.0.9"):
+                st_lan = await client.get("/api/auth/status", headers={"X-Forwarded-For": lan_ip})
+                assert st_lan.json()["dev_auto_login"] is False
+                assert (
+                    await client.post("/api/auth/dev-login", headers={"X-Forwarded-For": lan_ip})
+                ).status_code == 404
+
+            # ...and allowed only with DEV_AUTO_LOGIN_LAN=true
+            monkeypatch.setenv("DEV_AUTO_LOGIN_LAN", "true")
+            get_settings.cache_clear()
             for lan_ip in ("192.168.68.110", "10.0.1.5", "172.16.0.9"):
                 assert (
                     await client.post("/api/auth/dev-login", headers={"X-Forwarded-For": lan_ip})
                 ).status_code == 200
+            monkeypatch.delenv("DEV_AUTO_LOGIN_LAN")
+            get_settings.cache_clear()
 
             # 3. Public IP in X-Forwarded-For or X-Real-IP -> strictly 404 & status False
             for bad_xff in ("8.8.8.8", "192.168.68.110, 203.0.113.9", "not-an-ip"):

@@ -583,22 +583,52 @@ def _is_loopback_or_rfc1918(raw_ip: str | None) -> bool:
     return False
 
 
+def _is_loopback(raw_ip: str | None) -> bool:
+    clean = (raw_ip or "").strip()
+    if clean.lower() in {"localhost", "testclient"}:
+        return True
+    if clean.startswith("[") and "]" in clean:
+        clean = clean[1 : clean.index("]")]
+    try:
+        addr = ipaddress.ip_address(clean.split("%", 1)[0])
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return addr.is_loopback
+
+
 def _dev_auto_login_active(request: Request, settings) -> bool:
+    """Passwordless owner login for local dev.
+
+    By default only for this machine: loopback, or the PC's own LAN address (the browser on
+    the same PC opening the LAN URL). Other devices on the Wi-Fi need DEV_AUTO_LOGIN_LAN=true,
+    otherwise anyone on the network would get the owner's account.
+    """
     if not bool(getattr(settings, "dev_auto_login_owner", False)):
         return False
     env_name = (getattr(settings, "app_env", "") or "").strip().lower()
     if env_name in {"production", "prod"}:
         return False
+    allow_lan = bool(getattr(settings, "dev_auto_login_lan", False))
+    server = request.scope.get("server") or ("", 0)
+    own_ip = str(server[0] or "")
+
+    def allowed(ip: str) -> bool:
+        if allow_lan:
+            return _is_loopback_or_rfc1918(ip)
+        return _is_loopback(ip) or (bool(own_ip) and ip == own_ip and _is_loopback_or_rfc1918(ip))
+
     peer = request.client.host if request.client else ""
-    if not _is_loopback_or_rfc1918(peer):
+    if not allowed(peer):
         return False
     xff = (request.headers.get("x-forwarded-for") or "").strip()
     if xff:
         hops = [part.strip() for part in xff.split(",") if part.strip()]
-        if not hops or not all(_is_loopback_or_rfc1918(hop) for hop in hops):
+        if not hops or not all(allowed(hop) for hop in hops):
             return False
     x_real_ip = (request.headers.get("x-real-ip") or "").strip()
-    if x_real_ip and not _is_loopback_or_rfc1918(x_real_ip):
+    if x_real_ip and not allowed(x_real_ip):
         return False
     return True
 

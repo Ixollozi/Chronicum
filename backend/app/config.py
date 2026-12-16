@@ -162,6 +162,8 @@ class Settings(BaseSettings):
     # --- Password auth, registration & per-user quotas -----------------------------------
     app_env: str = "development"
     dev_auto_login_owner: bool = False
+    # Also auto-login other devices on the LAN (phone). Off: only this PC gets it.
+    dev_auto_login_lan: bool = False
     password_auth_enabled: bool = True
     registration_open: bool = True
     owner_email: str = ""
@@ -212,6 +214,7 @@ class Settings(BaseSettings):
     def _apply_production_hardening(self) -> "Settings":
         if self.is_production:
             self.dev_auto_login_owner = False
+            self.dev_auto_login_lan = False
             self.allow_admin_token = False
             self.allow_query_token = False
             self.api_docs_enabled = False
@@ -330,7 +333,11 @@ class Settings(BaseSettings):
             warnings.append("RATE_LIMIT_ENABLED=false — API endpoints are not rate limited.")
         if self.dev_auto_login_owner:
             warnings.append(
-                "DEV_AUTO_LOGIN_OWNER=true — loopback/LAN requests auto-login as owner without password or Google. Disable outside local dev."
+                "DEV_AUTO_LOGIN_OWNER=true — requests from this PC auto-login as owner without password or Google. Disable outside local dev."
+            )
+        if self.dev_auto_login_owner and self.dev_auto_login_lan:
+            warnings.append(
+                "DEV_AUTO_LOGIN_LAN=true — any device on the local network gets the owner's account without a password."
             )
         if self.is_production and self.registration_open:
             warnings.append(

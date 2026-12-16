@@ -9,6 +9,9 @@ web/.env.local
 *.key
 credentials.json
 secrets/
+.claude/settings.local.json
+deploy/mcp_upstreams.json
+mcp_upstreams.json
 *cookies*.txt
 **/instagram_cookies.txt
 
@@ -89,3 +92,5 @@ docker-compose.override.yml
 
 
 docs/INSTAGRAM_LINKS.md
+# Notes about real machines, people and home network: local only, never public
+docs/private/

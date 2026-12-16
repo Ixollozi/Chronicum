@@ -288,7 +288,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         })}
         {authStatus.devAutoLogin && (
           <span
-            title="Dev auto-login активен (DEV_AUTO_LOGIN_OWNER=true, только localhost/LAN)"
+            title="Dev auto-login активен (DEV_AUTO_LOGIN_OWNER=true, только с этого ПК)"
             className="ml-1 inline-flex items-center rounded-full border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 text-[11px] font-semibold tracking-wider text-amber-600 backdrop-blur-md dark:text-amber-300"
           >
             DEV
@@ -298,7 +298,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
       {authStatus.devAutoLogin && (
         <span
-          title="Dev auto-login активен (DEV_AUTO_LOGIN_OWNER=true, только localhost/LAN)"
+          title="Dev auto-login активен (DEV_AUTO_LOGIN_OWNER=true, только с этого ПК)"
           className="pointer-events-none fixed right-3 top-3 z-[90] inline-flex items-center rounded-full border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold tracking-wider text-amber-600 backdrop-blur-md dark:text-amber-300 md:hidden"
         >
           DEV
