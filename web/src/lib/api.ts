@@ -462,6 +462,7 @@ async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
       try {
         const data = JSON.parse(body);
         if (typeof data?.detail === "string") detail = data.detail;
+        else if (typeof data?.error_description === "string") detail = data.error_description;
         else if (Array.isArray(data?.detail))
           detail = data.detail.map((d: { msg?: string }) => d.msg || JSON.stringify(d)).join("; ");
         else detail = JSON.stringify(data);
@@ -692,6 +693,45 @@ export const client = {
     }),
   revokeAuthToken: (id: string) =>
     api<{ ok: boolean }>(`/api/auth/tokens/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  /** OAuth consent page: which app is asking and where it returns to. */
+  oauthCheck: (params: OAuthAuthorizeParams) =>
+    api<{
+      client_name: string;
+      redirect_host: string;
+      error: { error: string; error_description: string } | null;
+    }>("/api/oauth/authorize/check", { method: "POST", body: JSON.stringify(params) }),
+  /** Signed-in user allows or denies an MCP client; returns where to send the browser. */
+  oauthAuthorize: (params: OAuthAuthorizeParams & { approve: boolean }) =>
+    api<{ redirect_to: string }>("/api/oauth/authorize", { method: "POST", body: JSON.stringify(params) }),
+  syncStatus: () =>
+    api<{ configured: boolean; signed_in: boolean; remote_url: string | null; account: string | null }>(
+      "/api/sync/status"
+    ),
+  listAgentDocs: (kind?: "skill" | "rule") =>
+    api<{ items: AgentDocSummary[]; source: "server" | "local" }>(
+      `/api/agent-docs${kind ? `?kind=${kind}` : ""}`
+    ),
+};
+
+export type OAuthAuthorizeParams = {
+  client_id: string;
+  redirect_uri: string;
+  response_type?: string;
+  code_challenge?: string;
+  code_challenge_method?: string;
+  state?: string;
+  resource?: string;
+  scope?: string;
+};
+
+export type AgentDocSummary = {
+  kind: "skill" | "rule";
+  name: string;
+  description: string | null;
+  version: number;
+  content_hash: string;
+  updated_at: string | null;
+  source: string | null;
 };
 
 export type ClientCard = {

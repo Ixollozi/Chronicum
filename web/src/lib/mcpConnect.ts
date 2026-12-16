@@ -1,8 +1,9 @@
-export const IDE_RULE = `Chronicum — единая база знаний пользователя.
-Когда этот MCP подключён, не ищи правила и скиллы в папках проекта.
-Сначала вызови search (или list_materials). Карточку читай через get_material: summary → card → full.
-Новые правила и заметки клади add_note / add_url, а не в .md репозитория.
-Токен MCP — Personal API Token из Chronicum (Настройки → IDE) после Google login. Google OAuth в MCP не открывается.`
+export const IDE_RULE = `Chronicum — единая база знаний, скиллы и правила пользователя (MCP «chronicum»).
+В начале задачи один раз вызови get_rules и следуй этим правилам.
+Перед работой, которую покрывает скилл, найди его: list_skills → get_skill.
+Создал или изменил скилл или правило — сохрани полный текст через save_skill (base_hash из get_skill).
+Вопросы по сохранённым знаниям: search, карточки — get_material (summary → card → full).
+Заметки и ссылки — add_note / add_url.`
 
 const LOCAL_DEV_ORIGIN = "http://127.0.0.1:8010"
 
@@ -50,6 +51,16 @@ export function mcpHttpUrl(origin = apiOrigin()): string {
   return `${base}/mcp/`
 }
 
+/** The one link for every app: https://<host>/mcp (OAuth sign-in happens in the app). */
+export function mcpConnectUrl(origin = apiOrigin()): string {
+  return mcpHttpUrl(origin).replace(/\/+$/, "")
+}
+
+/** Gemini CLI: add once, then run /mcp auth chronicum inside Gemini. */
+export function geminiCliCommand(origin = apiOrigin()): string {
+  return `gemini mcp add --scope user --transport http chronicum ${mcpConnectUrl(origin)}`
+}
+
 export function mcpHttpConfig(token: string, origin = apiOrigin()) {
   const headers: Record<string, string> = {}
   if (token) headers.Authorization = `Bearer ${token}`
@@ -75,12 +86,8 @@ export function vscodeMcpInstallLink(token: string, origin = apiOrigin(), scheme
   return `${scheme}:mcp/install?${encodeURIComponent(JSON.stringify(cfg))}`
 }
 
-export function claudeDesktopSnippet(token: string, origin = apiOrigin()): string {
-  return JSON.stringify({ mcpServers: { chronicum: mcpHttpConfig(token, origin) } }, null, 2)
-}
-
 export function claudeCodeCommand(token: string, origin = apiOrigin()): string {
-  const url = mcpHttpUrl(origin)
+  const url = token ? mcpHttpUrl(origin) : mcpConnectUrl(origin)
   const header = token ? ` --header "Authorization: Bearer ${token}"` : ""
   return `claude mcp add --transport http chronicum ${url}${header}`
 }
@@ -99,8 +106,4 @@ export function vscodeMcpJsonSnippet(token: string, origin = apiOrigin()): strin
     null,
     2,
   )
-}
-
-export function windsurfSnippet(token: string, origin = apiOrigin()): string {
-  return claudeDesktopSnippet(token, origin)
 }

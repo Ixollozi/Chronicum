@@ -11,16 +11,20 @@ INSTRUCTIONS = (
     "The user's local rules and project instructions (CLAUDE.md, ~/.claude/rules, repo docs) take priority: "
     "if Chronicum conflicts with them, follow the local rules and tell the user about the conflict. "
     "Search here when the question is about the user's saved knowledge; if nothing relevant is found, say so instead of guessing. "
-    "AUTH: Google OAuth is not available inside MCP. After Sign in with Google in the Chronicum web app, "
-    "create a Personal API Token in the Chronicum web app: Settings → IDE tab, Personal API Token. "
-    "Put it in the MCP Bearer header (or CHRONICUM_TOKEN for local stdio). "
+    "AUTH: connect with the URL alone and sign in when the client asks (OAuth), "
+    "or put a Personal API Token from Settings → IDE into the Bearer header (CHRONICUM_TOKEN for local stdio). "
+    "SKILLS AND RULES live in Chronicum and are the same on every device and AI app. "
+    "At the start of a task call get_rules once and follow those rules (local rules still win on conflict). "
+    "Use list_skills / get_skill to find and read a skill before doing work it covers. "
+    "Whenever you create or change a skill or rule, save the full new text with save_skill "
+    "(pass base_hash from get_skill so a parallel edit is not overwritten; on a conflict, merge and save again). "
     "Use search for questions, list_materials/get_material for a specific card. "
     "get_material level=summary for citations, card for structured takeaways, "
     "teach for lesson pack (digest+explanation+tools+links, no raw_text), "
     "full only when you need raw_text. "
     "TRUST: teach or explain only when trust_level is mcp_safe. "
     "If trust_level is review or weak, warn the user and do not invent missing links/tools. "
-    "Put new rules, skills, and notes into the base with add_note or add_url. "
+    "Put notes into the base with add_note or add_url; skills and rules go through save_skill. "
     "For people/correspondence use list_clients, resolve_client, create_client, update_client, "
     "append_client_message, refresh_client_summary, get_client_context "
     "(summary + last messages — never dump the whole chat). "
@@ -38,6 +42,11 @@ READ_ONLY = ToolAnnotations(readOnlyHint=True, openWorldHint=False) if ToolAnnot
 # Writes that cost quota or fetch external content: not read-only, open world, nothing destroyed.
 WRITE_OPEN = (
     ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=True)
+    if ToolAnnotations else None
+)
+# Writes into the user's own cloud copy (skills/rules): an update replaces the previous text.
+WRITE_CLOUD = (
+    ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False)
     if ToolAnnotations else None
 )
 
@@ -146,6 +155,55 @@ def create_mcp():
                 q=q or None,
                 limit=limit,
             ))
+        except Exception as exc:
+            _fail(exc)
+
+    @mcp.tool(annotations=READ_ONLY)
+    async def get_rules() -> Any:
+        """The user's rules for AI agents (all of them, one text). Read once at the start of a task and follow them."""
+        try:
+            async with ChronicumClient() as client:
+                return await client.rules_bundle()
+        except Exception as exc:
+            _fail(exc)
+
+    @mcp.tool(annotations=READ_ONLY)
+    async def list_skills(kind: Literal["skill", "rule", "all"] = "skill") -> Any:
+        """List the user's skills (or rules): name, description, version, content_hash. Read one with get_skill."""
+        try:
+            async with ChronicumClient() as client:
+                data = await client.list_agent_docs(None if kind == "all" else kind)
+            return {"items": data.get("items") or []}
+        except Exception as exc:
+            _fail(exc)
+
+    @mcp.tool(annotations=READ_ONLY)
+    async def get_skill(name: str, kind: Literal["skill", "rule"] = "skill") -> Any:
+        """Full text of one skill (SKILL.md in content, extra files in files) or rule. Keep content_hash for save_skill."""
+        try:
+            async with ChronicumClient() as client:
+                return await client.get_agent_doc(kind, name)
+        except Exception as exc:
+            _fail(exc)
+
+    @mcp.tool(annotations=WRITE_CLOUD)
+    async def save_skill(
+        name: str,
+        content: str,
+        kind: Literal["skill", "rule"] = "skill",
+        files: dict[str, str] | None = None,
+        base_hash: str = "",
+        source: str = "",
+    ) -> Any:
+        """Create or update a skill or rule in the cloud so every device and AI app gets it.
+        content: the whole SKILL.md (skill) or rule markdown. files: other text files of a skill {relative_path: text}.
+        base_hash: content_hash you read with get_skill (empty for a new one); a 409 means it changed meanwhile —
+        merge with the returned current copy and save again. source: who saves, e.g. "Claude Code on <PC>"."""
+        try:
+            async with ChronicumClient() as client:
+                return await client.save_agent_doc(
+                    kind, name, content, files=files, base_hash=base_hash or None, source=source or None
+                )
         except Exception as exc:
             _fail(exc)
 

@@ -3,7 +3,7 @@ from __future__ import annotations
 import hmac
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 
 from chronicum_mcp.config import DEFAULT_DEV_TOKEN, OPEN_TOKENS
 from chronicum_mcp.request_token import reset_request_bearer, set_request_bearer
@@ -40,8 +40,12 @@ class BearerAuthMiddleware:
         *,
         allow_placeholder_secrets: bool = True,
         token_provider: Callable[[], tuple[str, bool]] | None = None,
+        token_validator: Callable[[str], Awaitable[bool]] | None = None,
     ) -> None:
         self.app = app
+        # When mounted inside the Chronicum API: check the token value too (revoked / unknown
+        # tokens get 401 here, so OAuth clients re-authorize instead of failing every tool call).
+        self._token_validator = token_validator
         self.token = (token or "").strip()
         self.allow_placeholder_secrets = allow_placeholder_secrets
         self._token_provider = token_provider
@@ -64,6 +68,27 @@ class BearerAuthMiddleware:
             headers.extend(extra_headers)
         await send({"type": "http.response.start", "status": status, "headers": headers})
         await send({"type": "http.response.body", "body": body})
+
+    @staticmethod
+    def _resource_metadata_url(headers: dict[str, str], scope) -> str:
+        """RFC 9728 pointer for OAuth discovery, built from the origin the client used."""
+        proto = (headers.get("x-forwarded-proto") or scope.get("scheme") or "http").split(",")[0].strip()
+        host = (headers.get("x-forwarded-host") or "").split(",")[0].strip() or headers.get("host", "")
+        if proto not in ("http", "https") or not host or any(c in host for c in ' "\\\r\n'):
+            return ""
+        return f"{proto}://{host}/.well-known/oauth-protected-resource/mcp"
+
+    async def _unauthorized(self, send, headers: dict[str, str], scope, description: str) -> None:
+        meta = self._resource_metadata_url(headers, scope)
+        challenge = 'Bearer error="invalid_token"'
+        if meta:
+            challenge += f', resource_metadata="{meta}"'
+        await self._send_json(
+            send,
+            401,
+            {"error": "invalid_token", "error_description": description},
+            extra_headers=[(b"www-authenticate", challenge.encode("latin1"))],
+        )
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
@@ -106,17 +131,21 @@ class BearerAuthMiddleware:
             )
             return
 
-        ok = bool(provided) and (
-            hmac.compare_digest(provided, expected) or _looks_like_user_credential(provided)
-        )
-        if not ok:
-            await self._send_json(
-                send,
-                401,
-                {"error": "invalid_token", "error_description": "Bearer token required"},
-                extra_headers=[(b"www-authenticate", b'Bearer error="invalid_token"')],
-            )
+        if not provided:
+            await self._unauthorized(send, headers, scope, "Bearer token required")
             return
+        is_admin = hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
+        if not is_admin and not _looks_like_user_credential(provided):
+            await self._unauthorized(send, headers, scope, "Bearer token required")
+            return
+        if not is_admin and self._token_validator is not None:
+            try:
+                valid = await self._token_validator(provided)
+            except Exception:
+                valid = True  # validator outage: fall back to the API's own per-call check
+            if not valid:
+                await self._unauthorized(send, headers, scope, "Token is invalid or revoked")
+                return
 
         tok = set_request_bearer(provided or expected)
         try:

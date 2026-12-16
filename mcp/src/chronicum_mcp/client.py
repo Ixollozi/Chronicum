@@ -4,6 +4,7 @@ import asyncio
 import json
 from collections import OrderedDict
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -120,6 +121,37 @@ class ChronicumClient:
         if status:
             params["status"] = status
         return await self._request("GET", "/api/tags", params=params)
+
+    async def list_agent_docs(self, kind: str | None = None) -> dict[str, Any]:
+        params = {"kind": kind} if kind else None
+        return await self._request("GET", "/api/agent-docs", params=params)
+
+    async def get_agent_doc(self, kind: str, name: str) -> dict[str, Any]:
+        return await self._request("GET", f"/api/agent-docs/{quote(kind, safe='')}/{quote(name, safe='')}")
+
+    async def save_agent_doc(
+        self,
+        kind: str,
+        name: str,
+        content: str,
+        *,
+        files: dict[str, str] | None = None,
+        base_hash: str | None = None,
+        source: str | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"content": content}
+        if files:
+            body["files"] = files
+        if base_hash:
+            body["base_hash"] = base_hash
+        if source:
+            body["source"] = source
+        return await self._request(
+            "PUT", f"/api/agent-docs/{quote(kind, safe='')}/{quote(name, safe='')}", json=body
+        )
+
+    async def rules_bundle(self) -> dict[str, Any]:
+        return await self._request("GET", "/api/agent-docs/rules/bundle")
 
     async def add_note(self, text: str) -> dict[str, Any]:
         return await self._request("POST", "/api/materials/note", json={"text": text})

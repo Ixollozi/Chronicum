@@ -19,14 +19,11 @@ import { ChangePasswordCard } from "@/components/ChangePasswordCard";
 import { sanitizeImageUrl } from "@/lib/security";
 import {
   IDE_RULE,
-  apiOrigin,
   claudeCodeCommand,
-  claudeDesktopSnippet,
   cursorMcpInstallLink,
-  mcpHttpUrl,
+  geminiCliCommand,
+  mcpConnectUrl,
   vscodeMcpInstallLink,
-  vscodeMcpJsonSnippet,
-  windsurfSnippet,
 } from "@/lib/mcpConnect";
 import { compactPersonalProfilePayload } from "@/lib/promptPayload";
 
@@ -174,6 +171,10 @@ function Tip({ text }: { text: string }) {
   );
 }
 
+const AGENT_SYNC_SETUP = `python scripts/agent_sync.py --login
+python scripts/agent_sync.py
+python scripts/agent_sync.py --install-hook`;
+
 export default function SettingsPage() {
   const [tab, setTab] = useState<"modes" | "context" | "keys" | "tags" | "ide">("modes");
   const [provider, setProvider] = useState<"groq" | "google">("groq");
@@ -201,7 +202,8 @@ export default function SettingsPage() {
   const [tokenLabel, setTokenLabel] = useState("Cursor MCP");
   const [freshToken, setFreshToken] = useState<string | null>(null);
   const [mcpKeyBusy, setMcpKeyBusy] = useState(false);
-  const [mcpKeyUrl, setMcpKeyUrl] = useState<string | null>(null);
+  const [cloudUrl, setCloudUrl] = useState<string | null>(null);
+  const [docCounts, setDocCounts] = useState<{ skills: number; rules: number; source: string } | null>(null);
   const [health, setHealth] = useState<{
     status: string;
     mode: string;
@@ -295,6 +297,20 @@ export default function SettingsPage() {
         .health()
         .then(setHealth)
         .catch(() => setHealth(null));
+      client
+        .syncStatus()
+        .then((st) => setCloudUrl(st.signed_in && st.remote_url ? st.remote_url : null))
+        .catch(() => setCloudUrl(null));
+      client
+        .listAgentDocs()
+        .then((res) =>
+          setDocCounts({
+            skills: res.items.filter((d) => d.kind === "skill").length,
+            rules: res.items.filter((d) => d.kind === "rule").length,
+            source: res.source,
+          })
+        )
+        .catch(() => setDocCounts(null));
     }
   }, [tab, loadKeys, loadTags]);
 
@@ -316,7 +332,6 @@ export default function SettingsPage() {
     setError(null);
     try {
       const out = await client.mintMcpKey();
-      setMcpKeyUrl(out.mcp_url);
       if (out.minted_on === "local") setFreshToken(out.token);
       try {
         await copyText("mcp-key", out.token);
@@ -404,8 +419,8 @@ export default function SettingsPage() {
   }
 
   // Only a personal token goes into IDE configs. The browser session JWT is never copied into files.
-  const hasPat = Boolean(freshToken);
-  const mcpBearer = freshToken ?? "";
+  const connectOrigin = cloudUrl ? cloudUrl.replace(/\/+$/, "") : undefined;
+  const connectUrl = mcpConnectUrl(connectOrigin);
 
   const lede =
     tab === "context"
@@ -1336,25 +1351,156 @@ export default function SettingsPage() {
         <div className="settings-panel" role="tabpanel" aria-label={activeTab.label}>
           <div className="settings-section-head">
             <div>
-              <p className="settings-kicker">1 · Доступ</p>
+              <p className="settings-kicker">1 · Одна ссылка</p>
               <h2 className="settings-section-title">
-                Personal API Token
-                <Tip text="Cursor и Claude принимают только Bearer из конфига. Google OAuth в MCP не открывается." />
+                Подключить Chronicum к любому ИИ
+                <Tip text="Приложение само откроет страницу входа Chronicum. Нажмите «Разрешить» — ключи вручную не нужны." />
+              </h2>
+            </div>
+          </div>
+
+          <div className="settings-info">
+            <p className="settings-kicker">Ссылка MCP</p>
+            <pre className="settings-ide-rule break-all whitespace-pre-wrap">{connectUrl}</pre>
+            <div className="settings-ide-actions mt-3">
+              <button type="button" className="settings-btn primary" onClick={() => copyText("link", connectUrl)}>
+                {copied === "link" ? "Ссылка скопирована" : "Скопировать ссылку"}
+              </button>
+              <a className="settings-btn" href={cursorMcpInstallLink("", connectOrigin)}>
+                Добавить в Cursor
+              </a>
+              <a className="settings-btn" href={vscodeMcpInstallLink("", connectOrigin)}>
+                Добавить в VS Code
+              </a>
+            </div>
+            <p className="settings-field-help mt-2">
+              {cloudUrl
+                ? "Это адрес сервера: им пользуются все устройства и приложения."
+                : health?.mcp_http
+                  ? "Это адрес этого компьютера. Для claude.ai и ChatGPT нужен адрес сервера — войдите в аккаунт сервера."
+                  : "MCP не смонтирован: поставьте пакет mcp в venv и перезапустите API."}
+            </p>
+          </div>
+
+          <ul className="settings-key-list mt-4">
+            <li className="settings-key-row">
+              <div>
+                <p className="settings-info-text">
+                  <strong>Claude</strong> (claude.ai, Desktop, Claude Code)
+                </p>
+                <p className="settings-field-help">
+                  Настройки → Коннекторы → Добавить свой коннектор → вставьте ссылку → Подключить → «Разрешить».
+                  Один раз в аккаунте — появится во всех приложениях Claude.
+                </p>
+              </div>
+            </li>
+            <li className="settings-key-row">
+              <div>
+                <p className="settings-info-text">
+                  <strong>ChatGPT</strong>
+                </p>
+                <p className="settings-field-help">
+                  Настройки → Приложения → Режим разработчика → Создать → вставьте ссылку, вход OAuth → «Разрешить».
+                </p>
+              </div>
+            </li>
+            <li className="settings-key-row">
+              <div>
+                <p className="settings-info-text">
+                  <strong>Gemini CLI</strong>
+                </p>
+                <p className="settings-field-help">
+                  Выполните команду, затем в Gemini: <span className="settings-key-mono">/mcp auth chronicum</span>
+                </p>
+              </div>
+              <button type="button" className="settings-btn" onClick={() => copyText("gemini", geminiCliCommand(connectOrigin))}>
+                {copied === "gemini" ? "Скопировано" : "Команда"}
+              </button>
+            </li>
+            <li className="settings-key-row">
+              <div>
+                <p className="settings-info-text">
+                  <strong>Claude Code</strong> без аккаунта claude.ai
+                </p>
+                <p className="settings-field-help">
+                  Выполните команду, затем в Claude Code: <span className="settings-key-mono">/mcp</span> → Authenticate
+                </p>
+              </div>
+              <button type="button" className="settings-btn" onClick={() => copyText("code", claudeCodeCommand("", connectOrigin))}>
+                {copied === "code" ? "Скопировано" : "Команда"}
+              </button>
+            </li>
+            <li className="settings-key-row">
+              <div>
+                <p className="settings-info-text">
+                  <strong>Приложение без входа по OAuth</strong>
+                </p>
+                <p className="settings-field-help">
+                  Ссылка + заголовок <span className="settings-key-mono">Authorization: Bearer &lt;ключ&gt;</span>. Кнопка
+                  создаёт новый ключ и копирует его.
+                </p>
+              </div>
+              <button
+                type="button"
+                className="settings-btn"
+                disabled={!me?.id || mcpKeyBusy}
+                onClick={() => void copyMcpKey()}
+              >
+                {mcpKeyBusy ? "Создаю…" : copied === "mcp-key" ? "Ключ скопирован" : "Ключ"}
+              </button>
+            </li>
+          </ul>
+
+          <div className="settings-section-head mt-8">
+            <div>
+              <p className="settings-kicker">2 · Скиллы и правила</p>
+              <h2 className="settings-section-title">
+                Одинаковые на всех устройствах
+                <Tip text="Агенты читают и сохраняют их через MCP (get_rules, get_skill, save_skill). Claude Code на компьютере подтягивает их в ~/.claude при каждом запуске." />
+              </h2>
+            </div>
+          </div>
+          <div className="settings-info">
+            <p className="settings-info-text">
+              В облаке:{" "}
+              <strong>
+                {docCounts ? `${docCounts.skills} скиллов, ${docCounts.rules} правил` : "нет данных"}
+              </strong>
+              {docCounts ? ` · ${docCounts.source === "server" ? "сервер" : "этот компьютер"}` : ""}
+            </p>
+            <p className="settings-field-help mt-2">
+              Синхронизация с папкой Claude Code на этом компьютере — один раз из папки Chronicum:
+            </p>
+            <pre className="settings-ide-rule break-all whitespace-pre-wrap">{AGENT_SYNC_SETUP}</pre>
+            <div className="settings-ide-actions mt-3">
+              <button type="button" className="settings-btn" onClick={() => copyText("sync", AGENT_SYNC_SETUP)}>
+                {copied === "sync" ? "Скопировано" : "Скопировать команды"}
+              </button>
+              <button type="button" className="settings-btn" onClick={() => copyText("rule", IDE_RULE)}>
+                {copied === "rule" ? "Правило скопировано" : "Правило для агента"}
+              </button>
+            </div>
+          </div>
+
+          <div className="settings-section-head mt-8">
+            <div>
+              <p className="settings-kicker">3 · Доступы</p>
+              <h2 className="settings-section-title">
+                Подключённые приложения и ключи
+                <Tip text="Каждое приложение после «Разрешить» получает свой ключ «MCP: <приложение>». Отзовите — и доступ пропадёт." />
               </h2>
             </div>
           </div>
 
           {!me?.id ? (
-            <p className="settings-field-help">
-              Токены MCP привязаны к Google-аккаунту сверху.
-            </p>
+            <p className="settings-field-help">Войдите в аккаунт, чтобы управлять доступами.</p>
           ) : (
             <>
               <div className="settings-add">
                 <input
                   value={tokenLabel}
                   onChange={(e) => setTokenLabel(e.target.value)}
-                  placeholder="Подпись (Cursor MCP)"
+                  placeholder="Подпись ключа"
                   className="settings-input"
                   autoComplete="off"
                 />
@@ -1362,7 +1508,7 @@ export default function SettingsPage() {
                   <button
                     type="button"
                     disabled={busy}
-                    className="settings-btn primary"
+                    className="settings-btn"
                     onClick={async () => {
                       setBusy(true);
                       setError(null);
@@ -1377,29 +1523,19 @@ export default function SettingsPage() {
                       }
                     }}
                   >
-                    Создать токен
+                    Создать ключ вручную
                   </button>
                 </div>
               </div>
               {freshToken && (
                 <div className="settings-info mt-4">
-                  <p className="settings-kicker">Покажи один раз</p>
+                  <p className="settings-kicker">Показывается один раз</p>
                   <pre className="settings-ide-rule break-all whitespace-pre-wrap">{freshToken}</pre>
                   <div className="settings-ide-actions mt-3">
-                    <button
-                      type="button"
-                      className="settings-btn primary"
-                      onClick={() => copyText("pat", freshToken)}
-                    >
-                      {copied === "pat" ? "Скопировано" : "Скопировать токен"}
+                    <button type="button" className="settings-btn primary" onClick={() => copyText("pat", freshToken)}>
+                      {copied === "pat" ? "Скопировано" : "Скопировать ключ"}
                     </button>
-                    <a className="settings-btn primary" href={cursorMcpInstallLink(freshToken)}>
-                      Добавить в Cursor
-                    </a>
                   </div>
-                  <p className="settings-field-help mt-2">
-                    Сохрани токен — повторно его не показать. Потом можно отозвать.
-                  </p>
                 </div>
               )}
               <ul className="settings-key-list mt-4">
@@ -1407,21 +1543,19 @@ export default function SettingsPage() {
                   <li key={t.id} className="settings-key-row">
                     <div>
                       <p className="settings-info-text">
-                        <strong>{t.label || "MCP token"}</strong>{" "}
+                        <strong>{t.label || "Ключ"}</strong>{" "}
                         <span className="settings-key-mono">{t.token_prefix}…</span>
                       </p>
                       <p className="settings-field-help">
                         создан {t.created_at ? new Date(t.created_at).toLocaleString() : "—"}
-                        {t.last_used_at
-                          ? ` · last ${new Date(t.last_used_at).toLocaleString()}`
-                          : ""}
+                        {t.last_used_at ? ` · использован ${new Date(t.last_used_at).toLocaleString()}` : ""}
                       </p>
                     </div>
                     <button
                       type="button"
                       className="settings-btn danger"
                       onClick={async () => {
-                        if (!window.confirm("Отозвать токен?")) return;
+                        if (!window.confirm("Отозвать доступ?")) return;
                         await client.revokeAuthToken(t.id);
                         if (freshToken?.startsWith(t.token_prefix)) setFreshToken(null);
                         setMcpTokens(await client.listAuthTokens());
@@ -1434,123 +1568,14 @@ export default function SettingsPage() {
                 {mcpTokens.length === 0 && (
                   <li className="settings-empty">
                     <p className="settings-empty-title" style={{ fontFamily: "var(--font-display)" }}>
-                      Токенов нет
+                      Доступов пока нет
                     </p>
-                    <p className="settings-empty-desc">Создай Personal API Token для Cursor MCP</p>
+                    <p className="settings-empty-desc">Подключите приложение по ссылке выше</p>
                   </li>
                 )}
               </ul>
             </>
           )}
-
-          <div className="settings-section-head mt-8">
-            <div>
-              <p className="settings-kicker">2 · Подключение</p>
-              <h2 className="settings-section-title">
-                Добавить в IDE
-                <Tip text="Cursor откроет диалог установки MCP. Подтверди его. Сайт не может тихо прописать конфиг или User Rules." />
-              </h2>
-            </div>
-          </div>
-
-          <div className="settings-info">
-            <p className="settings-kicker">Статус</p>
-            <p className="settings-info-text">
-              API:{" "}
-              <strong>
-                {health ? `${health.status} · ${health.mode}` : "не отвечает"}
-              </strong>
-              {health ? ` · AI ${health.ai_ready ? "готов" : "без ключей"}` : ""}
-            </p>
-            <p className="settings-field-help mt-2">
-              MCP HTTP:{" "}
-              {health?.mcp_http
-                ? `${mcpHttpUrl()} — тот же процесс, что и кабинет`
-                : "не смонтирован (поставь пакет mcp в venv и перезапусти API)"}
-            </p>
-          </div>
-
-          <p className="settings-field-help mb-3">
-            В кнопках ниже —{" "}
-            {freshToken ? "свежий PAT" : "нужен PAT: создай токен выше"}.
-            Для Cursor надёжнее Personal API Token сверху.
-          </p>
-          <div className="settings-ide-actions">
-            <a className="settings-btn primary" href={hasPat ? cursorMcpInstallLink(mcpBearer) : undefined} aria-disabled={!hasPat}>
-              Добавить в Cursor
-            </a>
-            <a className="settings-btn primary" href={hasPat ? vscodeMcpInstallLink(mcpBearer) : undefined} aria-disabled={!hasPat}>
-              Добавить в VS Code
-            </a>
-            <a className="settings-btn" href={hasPat ? vscodeMcpInstallLink(mcpBearer, apiOrigin(), "vscode-insiders") : undefined} aria-disabled={!hasPat}>
-              VS Code Insiders
-            </a>
-          </div>
-          <p className="settings-field-help mt-3">
-            Эти три кнопки открывают IDE. Нужно подтвердить диалог. API должен быть запущен.
-          </p>
-          <p className="settings-field-help mt-2">
-            Для claude.ai: в Customize → Connectors → Add custom connector укажи URL{" "}
-            <span className="settings-key-mono">{mcpKeyUrl ?? mcpHttpUrl()}</span>, выбери «No sign-in» и добавь заголовок
-            Authorization: Bearer &lt;ключ&gt;. Кнопка «Ключ для claude.ai» создаёт новый ключ и копирует его.
-          </p>
-
-          <div className="settings-ide-actions">
-            <button
-              type="button"
-              className="settings-btn"
-              onClick={() => copyText("rule", IDE_RULE)}
-            >
-              {copied === "rule" ? "Правило скопировано" : "Скопировать правило"}
-            </button>
-            <button
-              type="button"
-              className="settings-btn"
-              disabled={!hasPat}
-              onClick={() => copyText("claude", claudeDesktopSnippet(mcpBearer))}
-            >
-              {copied === "claude" ? "JSON скопирован" : "Claude Desktop"}
-            </button>
-            <button
-              type="button"
-              className="settings-btn"
-              disabled={!hasPat}
-              onClick={() => copyText("code", claudeCodeCommand(mcpBearer))}
-            >
-              {copied === "code" ? "Команда скопирована" : "Claude Code CLI"}
-            </button>
-            <button
-              type="button"
-              className="settings-btn"
-              disabled={!me?.id || mcpKeyBusy}
-              title="Создаёт новый ключ и копирует его (claude.ai → Connectors)"
-              onClick={() => void copyMcpKey()}
-            >
-              {mcpKeyBusy ? "Создаю…" : copied === "mcp-key" ? "Ключ скопирован" : "Ключ для claude.ai"}
-            </button>
-            <button
-              type="button"
-              className="settings-btn"
-              disabled={!hasPat}
-              onClick={() => copyText("windsurf", windsurfSnippet(mcpBearer))}
-            >
-              {copied === "windsurf" ? "JSON скопирован" : "Windsurf"}
-            </button>
-            <button
-              type="button"
-              className="settings-btn"
-              disabled={!hasPat}
-              onClick={() => copyText("vscodejson", vscodeMcpJsonSnippet(mcpBearer))}
-            >
-              {copied === "vscodejson" ? "JSON скопирован" : "VS Code mcp.json"}
-            </button>
-          </div>
-
-          <p className="settings-field-help mt-4">
-            Claude Desktop / Windsurf: вставь JSON в их mcp-конфиг. Claude Code: выполни команду в
-            терминале. Правило — в User Rules IDE, если хочешь жёстче instructions MCP.
-          </p>
-          <pre className="settings-ide-rule">{IDE_RULE}</pre>
         </div>
       )}
       </div>

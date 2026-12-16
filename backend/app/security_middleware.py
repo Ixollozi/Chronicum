@@ -229,7 +229,7 @@ def reset_rate_limits() -> None:
 def classify(method: str, path: str) -> str | None:
     if path == "/health" or not (path.startswith("/api/") or path.startswith("/mcp")):
         return None
-    if path.startswith("/api/auth/google"):
+    if path.startswith("/api/auth/google") or path.startswith("/api/oauth/"):
         return "auth"
     if method == "POST" and _INGEST_POST_RE.match(path):
         return "ingest"

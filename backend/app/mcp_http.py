@@ -179,6 +179,45 @@ def _current_mcp_auth_policy() -> tuple[str, bool]:
     return token, bool(settings.allow_placeholder_secrets)
 
 
+_VALID_TOKEN_TTL_SEC = 60.0
+_valid_tokens: dict[str, float] = {}
+
+
+async def validate_user_token(token: str) -> bool:
+    """True when `token` is a live session JWT or personal API token (cached for 60 s)."""
+    import hashlib
+    import time
+
+    from fastapi import HTTPException
+
+    from app.api.deps import require_auth
+    from app.db import SessionLocal
+
+    key = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    now = time.monotonic()
+    exp = _valid_tokens.get(key)
+    if exp is not None and exp > now:
+        return True
+    async with SessionLocal() as session:
+        try:
+            auth = await require_auth(authorization=f"Bearer {token}", token=None, session=session)
+        except HTTPException as exc:
+            if exc.status_code == 401:
+                _valid_tokens.pop(key, None)
+                return False
+            raise
+    if not auth.user_id and not auth.is_admin:
+        return False
+    if len(_valid_tokens) > 2000:
+        _valid_tokens.clear()
+    _valid_tokens[key] = now + _VALID_TOKEN_TTL_SEC
+    return True
+
+
+def reset_token_cache() -> None:
+    _valid_tokens.clear()
+
+
 def build_mcp_asgi(*, force_rebuild: bool = False) -> tuple[Any, Any] | tuple[None, None]:
     global _mcp, _asgi
     if _mcp is not None and not force_rebuild:
@@ -196,6 +235,13 @@ def build_mcp_asgi(*, force_rebuild: bool = False) -> tuple[Any, Any] | tuple[No
         token, allow_placeholders = _current_mcp_auth_policy()
         set_runtime_token(token)
         mcp = create_mcp()
+        try:
+            from app.services.mcp_upstreams import load_upstreams, register_upstream_tools
+
+            if load_upstreams():
+                register_upstream_tools(mcp)
+        except Exception as exc:
+            log.warning("mcp_upstreams_register_failed", error=str(exc)[:200])
         security_settings = build_mcp_transport_security(settings)
         # mcp 2.x: path and transport security are passed to streamable_http_app().
         # Mounted at /mcp, so the inner path is "/".
@@ -206,6 +252,7 @@ def build_mcp_asgi(*, force_rebuild: bool = False) -> tuple[Any, Any] | tuple[No
                 token=token,
                 allow_placeholder_secrets=allow_placeholders,
                 token_provider=_current_mcp_auth_policy,
+                token_validator=validate_user_token,
             )
         else:
             app = BearerAuthMiddleware(
@@ -213,6 +260,7 @@ def build_mcp_asgi(*, force_rebuild: bool = False) -> tuple[Any, Any] | tuple[No
                 token=token,
                 allow_placeholder_secrets=allow_placeholders,
                 token_provider=_current_mcp_auth_policy,
+                token_validator=validate_user_token,
             )
         _mcp, _asgi = mcp, app
         _sync_session_manager_security(settings)

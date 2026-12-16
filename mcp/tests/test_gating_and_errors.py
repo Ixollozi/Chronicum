@@ -92,8 +92,20 @@ def test_gateway_rejects_other_shapes(token):
 
 
 def test_instructions_point_to_ide_tab():
-    assert "Settings → IDE tab" in INSTRUCTIONS
+    assert "Settings → IDE" in INSTRUCTIONS
     assert "Settings → Account" not in INSTRUCTIONS
+    # One-link connect and the shared skills/rules workflow are explained to the agent.
+    assert "OAuth" in INSTRUCTIONS and "get_rules" in INSTRUCTIONS and "save_skill" in INSTRUCTIONS
+
+
+def test_skill_tools_are_annotated():
+    import asyncio
+
+    tools = {t.name: t for t in asyncio.run(create_mcp().list_tools())}
+    for name in ("get_rules", "list_skills", "get_skill"):
+        assert tools[name].annotations.read_only_hint is True, name
+    save = tools["save_skill"].annotations
+    assert save.read_only_hint is False and save.idempotent_hint is True
 
 
 def test_writes_and_reads_are_annotated_correctly():

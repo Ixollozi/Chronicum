@@ -240,6 +240,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       />
     );
   }
+  // OAuth consent for MCP clients: a bare screen, no app navigation around it.
+  if (pathname.startsWith("/oauth/")) {
+    return <>{children}</>;
+  }
   const isGraph = pathname === "/graph";
   const isArchive = pathname === "/archive";
   const isSettings = pathname === "/settings";

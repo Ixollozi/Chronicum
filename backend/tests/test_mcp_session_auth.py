@@ -26,6 +26,11 @@ def prod_env(monkeypatch):
     monkeypatch.setenv("ALLOW_PLACEHOLDER_SECRETS", "false")
     from app.config import get_settings
 
+    async def accept_known_users(token: str) -> bool:
+        # USER_A/USER_B stand for live personal tokens; the DB check itself is covered in test_mcp_cloud.
+        return token in (USER_A, USER_B)
+
+    monkeypatch.setattr("app.mcp_http.validate_user_token", accept_known_users)
     get_settings.cache_clear()
     yield
     get_settings.cache_clear()

@@ -25,6 +25,27 @@ const nextConfig: NextConfig = {
         source: "/health",
         destination: `${apiInternalUrl}/health`,
       },
+      // OAuth discovery for MCP clients ("one link" connect): served by the API.
+      {
+        source: "/.well-known/oauth-protected-resource/:path*",
+        destination: `${apiInternalUrl}/.well-known/oauth-protected-resource/:path*`,
+      },
+      {
+        source: "/.well-known/oauth-protected-resource",
+        destination: `${apiInternalUrl}/.well-known/oauth-protected-resource`,
+      },
+      {
+        source: "/.well-known/oauth-authorization-server/:path*",
+        destination: `${apiInternalUrl}/.well-known/oauth-authorization-server/:path*`,
+      },
+      {
+        source: "/.well-known/oauth-authorization-server",
+        destination: `${apiInternalUrl}/.well-known/oauth-authorization-server`,
+      },
+      {
+        source: "/.well-known/openid-configuration",
+        destination: `${apiInternalUrl}/.well-known/openid-configuration`,
+      },
     ];
   },
   async headers() {

@@ -2,7 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   claudeCodeCommand,
-  claudeDesktopSnippet,
+  geminiCliCommand,
+  mcpConnectUrl,
   cursorMcpInstallLink,
   mcpHttpConfig,
   mcpHttpUrl,
@@ -50,7 +51,12 @@ test("all client snippets use the /mcp/ endpoint on the given origin", () => {
   const url = "https://chronicum.example.com/mcp/";
   assert.deepEqual(mcpHttpConfig("chr_x", origin), { url, headers: { Authorization: "Bearer chr_x" } });
   assert.deepEqual(mcpHttpConfig("", origin), { url, headers: {} });
-  assert.equal(JSON.parse(claudeDesktopSnippet("chr_x", origin)).mcpServers.chronicum.url, url);
+  assert.equal(mcpConnectUrl(origin), "https://chronicum.example.com/mcp");
+  assert.equal(
+    geminiCliCommand(origin),
+    "gemini mcp add --scope user --transport http chronicum https://chronicum.example.com/mcp",
+  );
+  assert.equal(claudeCodeCommand("", origin), "claude mcp add --transport http chronicum https://chronicum.example.com/mcp");
   assert.equal(JSON.parse(vscodeMcpJsonSnippet("chr_x", origin)).servers.chronicum.url, url);
   assert.match(claudeCodeCommand("chr_x", origin), /chronicum https:\/\/chronicum\.example\.com\/mcp\/ --header/);
 
