@@ -393,6 +393,16 @@ select option {
   color: color-mix(in srgb, var(--muted) 88%, transparent);
 }
 
+.auth-gate-about {
+  margin: 2.25rem 0 0;
+  max-width: 21rem;
+  border-top: 1px solid color-mix(in srgb, var(--line) 70%, transparent);
+  padding-top: 1.1rem;
+  font-size: 0.75rem;
+  line-height: 1.55;
+  color: color-mix(in srgb, var(--muted) 82%, transparent);
+}
+
 .auth-gate-stack--form {
   width: min(100%, 23rem);
   padding: 1.5rem 0;

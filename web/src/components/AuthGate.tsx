@@ -493,6 +493,11 @@ export function AuthGate({
             </form>
           )}
         </div>
+
+        <p className="auth-gate-about animate-fade" style={{ animationDelay: "220ms" }}>
+          Chronicum — персональная база знаний. Сохраняйте видео, статьи и заметки, ищите по ним и
+          подключайте свою базу, скиллы и правила к Claude, ChatGPT, Gemini и Cursor по одной ссылке MCP.
+        </p>
       </div>
     </main>
   );

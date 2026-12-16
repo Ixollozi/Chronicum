@@ -19,7 +19,8 @@ const figtree = Figtree({
 export const metadata: Metadata = {
   metadataBase: new URL(process.env.NEXT_PUBLIC_SITE_URL || "http://127.0.0.1:3000"),
   title: "Chronicum",
-  description: "Персональная база знаний — кабинет материалов",
+  description:
+    "Chronicum — персональная база знаний: видео, статьи и заметки с поиском и выжимками, подключается к Claude, ChatGPT и Gemini по ссылке MCP.",
   applicationName: "Chronicum",
   manifest: "/site.webmanifest",
   appleWebApp: {
