@@ -1,14 +1,13 @@
 {
-  "_comment": "Copy to data/mcp_upstreams.json on the server. Keys are ${VAR} from the server .env, never put them here. stdio servers need Node.js (npx) on the server.",
+  "_comment": "Copy to data/mcp_upstreams.json on the server (chmod 600). Keys are ${VAR} from the server .env, never put them here. stdio servers need Node.js (npx) on the server; pin versions and prefer the npm cache so they start inside the 45 s list timeout. Only add servers that work without a local app or browser: devtools that attach to a running app (e.g. threejs-devtools-mcp) do not belong here. markfetch (web-fetch) needs Node 22+.",
   "servers": [
     {"name": "context7", "description": "Up-to-date library and framework docs", "url": "https://mcp.context7.com/mcp", "headers": {"CONTEXT7_API_KEY": "${CONTEXT7_API_KEY}"}},
-    {"name": "refero", "description": "Design references: real app and site screens", "url": "https://api.refero.design/mcp", "headers": {"Authorization": "Bearer ${REFERO_API_KEY}"}},
+    {"name": "refero", "description": "Design references: real app and site screens", "url": "https://api.refero.design/mcp", "headers": {"Authorization": "${REFERO_AUTHORIZATION}"}},
     {"name": "21st", "description": "React/shadcn UI components and landing sections", "url": "https://21st.dev/api/mcp", "headers": {"x-api-key": "${TWENTYFIRST_API_KEY}"}},
-    {"name": "jina", "description": "Web search and read any URL as markdown", "url": "https://mcp.jina.ai/v1"},
-    {"name": "web-fetch", "description": "Fetch a page as markdown", "command": "npx", "args": ["-y", "markfetch"]},
-    {"name": "magicui", "description": "Magic UI animated components", "command": "npx", "args": ["-y", "magicui-mcp"]},
-    {"name": "shadcn", "description": "shadcn/ui registry", "command": "npx", "args": ["-y", "shadcn@latest", "mcp"]},
-    {"name": "gsap", "description": "GSAP animation expert", "command": "npx", "args": ["-y", "bruzethegreat-gsap-master-mcp-server"]},
-    {"name": "lenis", "description": "Scroll, motion and art direction patterns", "command": "npx", "args": ["-y", "creative-dev-mcp"]}
+    {"name": "jina", "description": "Web search and read any URL as markdown", "url": "${JINA_MCP_URL:-https://mcp.jina.ai/v1}"},
+    {"name": "magicui", "description": "Magic UI animated components", "command": "npx", "args": ["-y", "magicui-mcp"], "env": {"npm_config_prefer_offline": "true", "npm_config_update_notifier": "false"}},
+    {"name": "shadcn", "description": "shadcn/ui registry", "command": "npx", "args": ["-y", "shadcn@4.24.1", "mcp"], "env": {"npm_config_prefer_offline": "true", "npm_config_update_notifier": "false"}},
+    {"name": "gsap", "description": "GSAP animation expert", "command": "npx", "args": ["-y", "bruzethegreat-gsap-master-mcp-server"], "env": {"npm_config_prefer_offline": "true", "npm_config_update_notifier": "false"}},
+    {"name": "lenis", "description": "Scroll, motion and art direction patterns", "command": "npx", "args": ["-y", "creative-dev-mcp"], "env": {"npm_config_prefer_offline": "true", "npm_config_update_notifier": "false"}}
   ]
 }
