@@ -13,7 +13,8 @@ Usage:
 
 Credentials, first found wins: CHRONICUM_TOKEN + CHRONICUM_URL (default https://chronicum.neosamptech.uz),
 or the server sign-in of the local Chronicum app (CHRONICUM_SESSION_FILE, default data/files/.sync_session.json
-next to this script), so a signed-in Chronicum needs no extra login.
+next to this script), or the app's own sync key (CHRONICUM_SYNC_REMOTE_URL/TOKEN in its .env),
+so a configured Chronicum needs no extra login.
 The local Chronicum app runs the same sync itself (Settings -> IDE switch); switching it off there also
 makes --hook skip.
 
@@ -280,6 +281,35 @@ def session_credentials() -> tuple[str, str] | None:
     return (server, token) if server and token else None
 
 
+def _read_env_file(path: Path) -> dict[str, str]:
+    out: dict[str, str] = {}
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return out
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        out[key.strip()] = value
+    return out
+
+
+def env_sync_credentials() -> tuple[str, str] | None:
+    """The sync key the local Chronicum app itself uses (CHRONICUM_SYNC_REMOTE_URL/TOKEN in its .env)."""
+    root = Path(__file__).resolve().parents[1]
+    merged: dict[str, str] = {}
+    for env_path in (root / ".env", root / "backend" / ".env"):  # same order as the app: backend wins
+        merged.update(_read_env_file(env_path))
+    server = merged.get("CHRONICUM_SYNC_REMOTE_URL", "").strip().rstrip("/")
+    token = merged.get("CHRONICUM_SYNC_TOKEN", "").strip()
+    return (server, token) if server and token else None
+
+
 def sync(api: Api, claude: Path, *, dry_run: bool, push_deletes: bool, source: str) -> dict[str, list[str]]:
     report: dict[str, list[str]] = {
         "pulled": [], "pushed": [], "conflicts": [], "trashed": [], "deleted_in_cloud": [], "skipped_files": [], "errors": []
@@ -472,7 +502,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0  # switched off in Chronicum Settings -> IDE
     token = (os.environ.get("CHRONICUM_TOKEN") or "").strip()
     if not token:
-        creds = session_credentials()
+        creds = session_credentials() or env_sync_credentials()
         if creds:
             base, token = creds
     if not token:

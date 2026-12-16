@@ -502,6 +502,7 @@ def test_agent_sync_without_token_does_not_break_a_session(tmp_path, monkeypatch
     sync_mod = _load_agent_sync()
     monkeypatch.delenv("CHRONICUM_TOKEN", raising=False)
     monkeypatch.setenv("CHRONICUM_SESSION_FILE", str(tmp_path / "none.json"))
+    monkeypatch.setattr(sync_mod, "env_sync_credentials", lambda: None)
     assert sync_mod.main(["--hook", "--claude-dir", str(tmp_path)]) == 0
     assert capsys.readouterr().out == ""  # silent in Claude's context until signed in
     assert sync_mod.main(["--claude-dir", str(tmp_path)]) == 2
@@ -589,3 +590,23 @@ async def test_chronicum_app_claude_sync_switch_and_run(monkeypatch, tmp_path):
     finally:
         sync_svc.clear_remote_session()
         await _cleanup(engine)
+
+
+def test_agent_sync_reads_the_apps_sync_key_from_env_files(tmp_path, monkeypatch):
+    sync_mod = _load_agent_sync()
+    root = tmp_path / "repo"
+    (root / "scripts").mkdir(parents=True)
+    (root / "backend").mkdir()
+    (root / ".env").write_text("CHRONICUM_SYNC_REMOTE_URL=https://old.example\nCHRONICUM_SYNC_TOKEN=root-key\n", encoding="utf-8")
+    (root / "backend" / ".env").write_text('# comment\nCHRONICUM_SYNC_REMOTE_URL="https://srv.example/"\n', encoding="utf-8")
+    monkeypatch.setattr(sync_mod, "__file__", str(root / "scripts" / "agent_sync.py"))
+    assert sync_mod.env_sync_credentials() == ("https://srv.example", "root-key")  # backend/.env wins, like the app
+    (root / ".env").write_text("CHRONICUM_SYNC_TOKEN=\n", encoding="utf-8")
+    assert sync_mod.env_sync_credentials() is None
+
+
+def test_skill_description_reads_yaml_block_scalars():
+    assert docs_svc.describe("---\nname: x\ndescription: >-\n  First line\n  second line\nlicense: MIT\n---\nbody") == "First line second line"
+    assert docs_svc.describe("---\ndescription: |\n  a\n  b\n---\n") == "a\nb"
+    assert docs_svc.describe('---\ndescription: "Quoted"\n---\n# T') == "Quoted"
+    assert docs_svc.describe("# Heading only\ntext") == "Heading only"

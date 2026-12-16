@@ -92,11 +92,21 @@ def describe(content: str) -> str | None:
     """`description:` from YAML frontmatter, else the first heading/line."""
     m = _FRONTMATTER_RE.match(content or "")
     if m:
-        for line in m.group(1).splitlines():
-            if line.lower().startswith("description:"):
-                value = line.split(":", 1)[1].strip().strip("\"'")
-                if value:
-                    return value[:500]
+        lines = m.group(1).splitlines()
+        for i, line in enumerate(lines):
+            if not line.lower().startswith("description:"):
+                continue
+            value = line.split(":", 1)[1].strip()
+            if value[:1] in (">", "|"):  # YAML block scalar: the text is on the indented lines below
+                block: list[str] = []
+                for nxt in lines[i + 1:]:
+                    if nxt.strip() and not nxt.startswith((" ", "\t")):
+                        break
+                    block.append(nxt.strip())
+                value = (" " if value[0] == ">" else "\n").join(x for x in block if x).strip()
+            value = value.strip().strip("\"'")
+            if value:
+                return value[:500]
         body = content[m.end():]
     else:
         body = content or ""
@@ -119,7 +129,7 @@ def summary(row: AgentDoc) -> dict[str, Any]:
     return {
         "kind": row.kind,
         "name": row.name,
-        "description": row.description,
+        "description": describe(row.content) if row.content else row.description,
         "version": row.version,
         "content_hash": row.content_hash,
         "updated_at": _iso(row.updated_at),
