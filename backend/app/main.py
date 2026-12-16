@@ -11,6 +11,7 @@ from app.api.auth_routes import router as auth_router
 from app.api.deps import AuthContext, require_auth
 from app.api.oauth_routes import router as oauth_router
 from app.api.agent_docs_routes import router as agent_docs_router
+from app.api.claude_sync_routes import router as claude_sync_router
 from app.api.routes import router as api_router
 from app.api.sync_routes import router as sync_router
 from app.config import get_settings
@@ -84,6 +85,13 @@ async def lifespan(_app: FastAPI):
         sync_task = start_auto_sync_task(current)
     except Exception as e:  # noqa: BLE001 — sync must not block startup
         log.warning("auto_sync_start_failed", error=str(e)[:300])
+    claude_task = None
+    try:
+        from app.services.claude_sync import start_task as start_claude_sync
+
+        claude_task = start_claude_sync()
+    except Exception as e:  # noqa: BLE001 — optional device feature
+        log.warning("claude_sync_start_failed", error=str(e)[:300])
     manager = getattr(_mcp_server, "session_manager", None) if _mcp_server is not None else None
     try:
         if manager is not None:
@@ -93,11 +101,11 @@ async def lifespan(_app: FastAPI):
             yield
     finally:
         try:
-            for task in (sync_task, backup_task):
+            for task in (sync_task, backup_task, claude_task):
                 if task is not None:
                     task.cancel()
             await asyncio.gather(
-                *(t for t in (sync_task, backup_task) if t is not None),
+                *(t for t in (sync_task, backup_task, claude_task) if t is not None),
                 return_exceptions=True,
             )
         finally:
@@ -218,6 +226,7 @@ app.include_router(api_router)
 app.include_router(sync_router)
 app.include_router(oauth_router)
 app.include_router(agent_docs_router)
+app.include_router(claude_sync_router)
 if _mcp_asgi is not None:
     app.mount("/mcp", _mcp_asgi)
 

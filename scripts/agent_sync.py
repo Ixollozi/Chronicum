@@ -11,7 +11,11 @@ Usage:
   python agent_sync.py --login         sign in once: mints a personal key and saves it as CHRONICUM_TOKEN
   python agent_sync.py --install-hook  add the SessionStart hook to ~/.claude/settings.json
 
-Credentials: CHRONICUM_TOKEN (personal key) and CHRONICUM_URL (default https://chronicum.neosamptech.uz).
+Credentials, first found wins: CHRONICUM_TOKEN + CHRONICUM_URL (default https://chronicum.neosamptech.uz),
+or the server sign-in of the local Chronicum app (CHRONICUM_SESSION_FILE, default data/files/.sync_session.json
+next to this script), so a signed-in Chronicum needs no extra login.
+The local Chronicum app runs the same sync itself (Settings -> IDE switch); switching it off there also
+makes --hook skip.
 
 Rules of the sync (safe by default):
   * changed only here  -> uploaded;  changed only in the cloud -> downloaded;
@@ -44,6 +48,8 @@ from typing import Any
 
 DEFAULT_URL = "https://chronicum.neosamptech.uz"
 STATE_NAME = ".chronicum-sync.json"
+LOCK_NAME = ".chronicum-sync.lock"
+LOCK_STALE_SEC = 300
 SKIP_DIRS = {"node_modules", "__pycache__", ".git", ".venv", "venv", "dist", "build", ".next"}
 MAX_FILE_BYTES = 256 * 1024
 MAX_SKILL_BYTES = 2 * 1024 * 1024
@@ -222,12 +228,66 @@ def save_state(claude: Path, state: dict[str, Any]) -> None:
     write_text(claude / STATE_NAME, json.dumps(state, ensure_ascii=False, indent=2))
 
 
+def is_disabled(claude: Path) -> bool:
+    return bool(load_state(claude).get("disabled"))
+
+
+def set_disabled(claude: Path, disabled: bool) -> None:
+    """Switch kept next to the sync state so the hook and the Chronicum app agree."""
+    state = load_state(claude)
+    state["disabled"] = bool(disabled)
+    claude.mkdir(parents=True, exist_ok=True)
+    save_state(claude, state)
+
+
+class SyncBusy(RuntimeError):
+    pass
+
+
+def sync_locked(api: Api, claude: Path, **kwargs: Any) -> dict[str, list[str]]:
+    """sync() with a lock file, so the hook and the Chronicum app never write at the same time."""
+    claude.mkdir(parents=True, exist_ok=True)
+    lock = claude / LOCK_NAME
+    try:
+        if lock.exists() and time.time() - lock.stat().st_mtime > LOCK_STALE_SEC:
+            lock.unlink()
+    except OSError:
+        pass
+    try:
+        fd = os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError as exc:
+        raise SyncBusy("another sync is running") from exc
+    try:
+        os.write(fd, str(os.getpid()).encode())
+        os.close(fd)
+        return sync(api, claude, **kwargs)
+    finally:
+        try:
+            lock.unlink()
+        except OSError:
+            pass
+
+
+def session_credentials() -> tuple[str, str] | None:
+    """Server URL + token saved by the local Chronicum app after signing in through the server."""
+    raw = os.environ.get("CHRONICUM_SESSION_FILE")
+    path = Path(raw) if raw else Path(__file__).resolve().parents[1] / "data" / "files" / ".sync_session.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    server, token = str(data.get("server") or "").rstrip("/"), str(data.get("token") or "")
+    return (server, token) if server and token else None
+
+
 def sync(api: Api, claude: Path, *, dry_run: bool, push_deletes: bool, source: str) -> dict[str, list[str]]:
     report: dict[str, list[str]] = {
         "pulled": [], "pushed": [], "conflicts": [], "trashed": [], "deleted_in_cloud": [], "skipped_files": [], "errors": []
     }
     status, data = api.call("GET", "/api/agent-docs", params={"since": "1970-01-01T00:00:00+00:00"})
     if status != 200 or not isinstance(data, dict):
+        if status == 401:
+            raise RuntimeError("cloud rejected the key (HTTP 401): sign in to Chronicum again")
         raise RuntimeError(f"cloud list failed: HTTP {status} {str(data)[:200]}")
     remote = {f"{x['kind']}/{x['name']}": x for x in data.get("items") or []}
     state = load_state(claude)
@@ -317,7 +377,15 @@ def sync(api: Api, claude: Path, *, dry_run: bool, push_deletes: bool, source: s
             report["errors"].append(f"{key}: {exc}")
 
     if not dry_run:
-        save_state(claude, {"server": api.base, "items": known, "last_sync": datetime.now(timezone.utc).isoformat()})
+        save_state(
+            claude,
+            {
+                "server": api.base,
+                "items": known,
+                "last_sync": datetime.now(timezone.utc).isoformat(),
+                "disabled": bool(load_state(claude).get("disabled")),
+            },
+        )
     return report
 
 
@@ -387,6 +455,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--login", action="store_true")
     ap.add_argument("--install-hook", action="store_true")
     args = ap.parse_args(argv)
+    for stream in (sys.stdout, sys.stderr):  # Claude Code reads hook output as UTF-8 (Windows pipes default to cp1251)
+        try:
+            stream.reconfigure(encoding="utf-8")
+        except (AttributeError, ValueError):
+            pass
     base = args.server.rstrip("/")
     claude = Path(args.claude_dir).expanduser()
 
@@ -395,19 +468,29 @@ def main(argv: list[str] | None = None) -> int:
     if args.install_hook:
         return do_install_hook(claude)
 
+    if args.hook and is_disabled(claude):
+        return 0  # switched off in Chronicum Settings -> IDE
     token = (os.environ.get("CHRONICUM_TOKEN") or "").strip()
     if not token:
-        msg = "Chronicum sync: нет CHRONICUM_TOKEN — один раз запустите: python agent_sync.py --login"
-        print(msg, file=sys.stderr if not args.hook else sys.stdout)
-        return 0 if args.hook else 2
+        creds = session_credentials()
+        if creds:
+            base, token = creds
+    if not token:
+        if args.hook:
+            return 0  # not signed in yet: stay silent (Settings -> IDE shows why), the session starts as usual
+        print("Chronicum sync: войдите в Chronicum через сервер или один раз запустите: python agent_sync.py --login",
+              file=sys.stderr)
+        return 2
     try:
-        report = sync(
+        report = sync_locked(
             Api(base, token),
             claude,
             dry_run=args.dry_run,
             push_deletes=args.push_deletes,
             source=f"agent-sync on {platform.node() or 'pc'}",
         )
+    except SyncBusy:
+        return 0  # the Chronicum app is syncing right now
     except Exception as exc:  # network down, server error: the session must still start
         print(f"Chronicum sync не выполнен: {exc}", file=sys.stderr if not args.hook else sys.stdout)
         return 0 if args.hook else 1

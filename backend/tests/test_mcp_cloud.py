@@ -501,5 +501,91 @@ def test_agent_sync_two_devices_edits_conflicts_and_deletes(tmp_path):
 def test_agent_sync_without_token_does_not_break_a_session(tmp_path, monkeypatch, capsys):
     sync_mod = _load_agent_sync()
     monkeypatch.delenv("CHRONICUM_TOKEN", raising=False)
+    monkeypatch.setenv("CHRONICUM_SESSION_FILE", str(tmp_path / "none.json"))
     assert sync_mod.main(["--hook", "--claude-dir", str(tmp_path)]) == 0
-    assert "--login" in capsys.readouterr().out
+    assert capsys.readouterr().out == ""  # silent in Claude's context until signed in
+    assert sync_mod.main(["--claude-dir", str(tmp_path)]) == 2
+    assert "--login" in capsys.readouterr().err
+
+
+def test_agent_sync_hook_respects_switch_lock_and_chronicum_sign_in(tmp_path, monkeypatch, capsys):
+    sync_mod = _load_agent_sync()
+    claude = tmp_path / "claude"
+    _write(claude / "rules" / "r.md", "# R\n")
+    cloud = FakeCloud()
+    used = {}
+
+    class SpyApi(sync_mod.Api):
+        def __init__(self, base, token):
+            super().__init__(base, token)
+            used["base"], used["token"] = base, token
+
+        def call(self, *a, **k):
+            return cloud.call(*a, **k)
+
+    monkeypatch.setattr(sync_mod, "Api", SpyApi)
+    monkeypatch.delenv("CHRONICUM_TOKEN", raising=False)
+    sess = tmp_path / "sess.json"
+    sess.write_text(json.dumps({"server": "https://srv.example/", "token": "jwt-from-chronicum"}), encoding="utf-8")
+    monkeypatch.setenv("CHRONICUM_SESSION_FILE", str(sess))
+
+    assert sync_mod.main(["--hook", "--claude-dir", str(claude)]) == 0
+    assert used == {"base": "https://srv.example", "token": "jwt-from-chronicum"}  # no extra login needed
+    assert "rule/r" in cloud.docs
+
+    sync_mod.set_disabled(claude, True)  # switched off in Settings
+    used.clear()
+    assert sync_mod.main(["--hook", "--claude-dir", str(claude)]) == 0 and used == {}
+    assert sync_mod.load_state(claude)["disabled"] is True
+    sync_mod.set_disabled(claude, False)
+
+    (claude / sync_mod.LOCK_NAME).write_text("123")  # the Chronicum app is syncing right now
+    with pytest.raises(sync_mod.SyncBusy):
+        sync_mod.sync_locked(sync_mod.Api("https://srv.example", "t"), claude, dry_run=True, push_deletes=False, source="t")
+    assert sync_mod.main(["--hook", "--claude-dir", str(claude)]) == 0  # busy is not an error
+    capsys.readouterr()
+
+
+@pytest.mark.asyncio
+async def test_chronicum_app_claude_sync_switch_and_run(monkeypatch, tmp_path):
+    engine, factory = await _make_app(monkeypatch, tmp_path)
+    claude = tmp_path / "claude-home"
+    _write(claude / "rules" / "git.md", "# Git\n")
+    monkeypatch.setenv("CLAUDE_DIR", str(claude))
+    get_settings.cache_clear()
+    from app.services import claude_sync
+    from app.services import sync as sync_svc
+
+    _o, jo = await _user(factory, "u-dev-owner1", "dev@example.com", owner=True)
+    h = {"Authorization": f"Bearer {jo}"}
+    try:
+        async with _client() as c:
+            st = (await c.get("/api/claude-sync", headers=h)).json()
+            assert st["enabled"] is False and st["available"] is False and st["unavailable_reason"] == "not_signed_in"
+            r = await c.patch("/api/claude-sync", json={"enabled": True}, headers=h)
+            assert r.status_code == 409  # cannot switch on before signing in through the server
+
+            sync_svc.save_remote_session("https://srv.example", "server-jwt", "dev", user_id="u-dev-owner1")
+            cloud = FakeCloud()
+            mod = claude_sync._script()
+            monkeypatch.setattr(mod.Api, "call", lambda self, *a, **k: cloud.call(*a, **k))
+
+            r = await c.patch("/api/claude-sync", json={"enabled": True}, headers=h)
+            assert r.status_code == 200, r.text
+            st = r.json()
+            assert st["enabled"] is True and st["last_report"]["pushed"] == 1 and "rule/git" in cloud.docs
+            assert mod.load_state(claude)["disabled"] is False
+
+            cloud.docs["rule/git"].update(content="# Git v2\n", content_hash=docs_svc.content_hash("# Git v2\n", {}))
+            st = (await c.post("/api/claude-sync/run", headers=h)).json()
+            assert st["last_report"]["pulled"] == 1 and (claude / "rules" / "git.md").read_text() == "# Git v2\n"
+
+            st = (await c.patch("/api/claude-sync", json={"enabled": False}, headers=h)).json()
+            assert st["enabled"] is False and mod.load_state(claude)["disabled"] is True
+
+            # Someone else signed in locally cannot drive this device's Claude folder.
+            _g, jg = await _user(factory, "u-dev-guest1", "guest@example.com")
+            assert (await c.get("/api/claude-sync", headers={"Authorization": f"Bearer {jg}"})).status_code == 403
+    finally:
+        sync_svc.clear_remote_session()
+        await _cleanup(engine)

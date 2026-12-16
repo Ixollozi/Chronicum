@@ -707,6 +707,10 @@ export const client = {
     api<{ configured: boolean; signed_in: boolean; remote_url: string | null; account: string | null }>(
       "/api/sync/status"
     ),
+  claudeSyncStatus: () => api<ClaudeSyncStatus>("/api/claude-sync"),
+  setClaudeSync: (enabled: boolean) =>
+    api<ClaudeSyncStatus>("/api/claude-sync", { method: "PATCH", body: JSON.stringify({ enabled }) }),
+  runClaudeSync: () => api<ClaudeSyncStatus>("/api/claude-sync/run", { method: "POST" }),
   listAgentDocs: (kind?: "skill" | "rule") =>
     api<{ items: AgentDocSummary[]; source: "server" | "local" }>(
       `/api/agent-docs${kind ? `?kind=${kind}` : ""}`
@@ -722,6 +726,26 @@ export type OAuthAuthorizeParams = {
   state?: string;
   resource?: string;
   scope?: string;
+};
+
+export type ClaudeSyncStatus = {
+  enabled: boolean;
+  available: boolean;
+  unavailable_reason: "server" | "not_signed_in" | null;
+  claude_dir: string;
+  interval_sec: number;
+  running: boolean;
+  last_run: string | null;
+  last_ok: string | null;
+  last_error: string | null;
+  last_report: {
+    pulled: number;
+    pushed: number;
+    conflicts: number;
+    trashed: number;
+    changed: string[];
+    errors: string[];
+  } | null;
 };
 
 export type AgentDocSummary = {

@@ -66,6 +66,8 @@ class Settings(BaseSettings):
     # External MCP servers proxied through /mcp (JSON list; keys as ${VAR} from the server env).
     mcp_upstreams: str = ""
     mcp_upstreams_file: str = "data/mcp_upstreams.json"
+    # Claude folder synced with the cloud skills/rules on this computer (default ~/.claude).
+    claude_dir: str = ""
 
     video_preview_threshold_min: int = 10
     video_full_score_threshold: int = 6

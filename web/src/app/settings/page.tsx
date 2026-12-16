@@ -9,6 +9,7 @@ import {
   type ApiKeyItem,
   type AppSettings,
   type AuthMe,
+  type ClaudeSyncStatus,
   type CookiesStatus,
   type PersonalApiToken,
   type PersonalProfile,
@@ -171,9 +172,26 @@ function Tip({ text }: { text: string }) {
   );
 }
 
-const AGENT_SYNC_SETUP = `python scripts/agent_sync.py --login
-python scripts/agent_sync.py
-python scripts/agent_sync.py --install-hook`;
+function claudeSyncLine(st: ClaudeSyncStatus): string {
+  if (!st.available && st.unavailable_reason === "not_signed_in") {
+    return "Нужен вход через аккаунт сервера: выйдите и войдите в Chronicum снова.";
+  }
+  if (!st.enabled) return `Выключено. Папка: ${st.claude_dir}`;
+  if (st.running) return "Синхронизирую…";
+  if (st.last_error) return `Ошибка: ${st.last_error}`;
+  if (!st.last_ok) return `Включено. Папка: ${st.claude_dir}`;
+  const when = new Date(st.last_ok).toLocaleString();
+  const r = st.last_report;
+  const parts = r
+    ? [
+        r.pulled ? `получено ${r.pulled}` : "",
+        r.pushed ? `отправлено ${r.pushed}` : "",
+        r.conflicts ? `конфликтов ${r.conflicts}` : "",
+        r.trashed ? `в корзину ${r.trashed}` : "",
+      ].filter(Boolean)
+    : [];
+  return `Синхронизировано ${when}${parts.length ? ` · ${parts.join(", ")}` : " · всё совпадает"}`;
+}
 
 export default function SettingsPage() {
   const [tab, setTab] = useState<"modes" | "context" | "keys" | "tags" | "ide">("modes");
@@ -203,6 +221,8 @@ export default function SettingsPage() {
   const [freshToken, setFreshToken] = useState<string | null>(null);
   const [mcpKeyBusy, setMcpKeyBusy] = useState(false);
   const [cloudUrl, setCloudUrl] = useState<string | null>(null);
+  const [claudeSync, setClaudeSync] = useState<ClaudeSyncStatus | null>(null);
+  const [claudeSyncBusy, setClaudeSyncBusy] = useState(false);
   const [docCounts, setDocCounts] = useState<{ skills: number; rules: number; source: string } | null>(null);
   const [health, setHealth] = useState<{
     status: string;
@@ -311,6 +331,10 @@ export default function SettingsPage() {
           })
         )
         .catch(() => setDocCounts(null));
+      client
+        .claudeSyncStatus()
+        .then(setClaudeSync)
+        .catch(() => setClaudeSync(null));
     }
   }, [tab, loadKeys, loadTags]);
 
@@ -344,6 +368,31 @@ export default function SettingsPage() {
       setError(e instanceof Error ? e.message : "Не удалось создать ключ MCP");
     } finally {
       setMcpKeyBusy(false);
+    }
+  }
+
+  async function toggleClaudeSync(enabled: boolean) {
+    setClaudeSyncBusy(true);
+    setError(null);
+    try {
+      setClaudeSync(await client.setClaudeSync(enabled));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Не удалось переключить синхронизацию");
+    } finally {
+      setClaudeSyncBusy(false);
+    }
+  }
+
+  async function runClaudeSyncNow() {
+    setClaudeSyncBusy(true);
+    setError(null);
+    try {
+      setClaudeSync(await client.runClaudeSync());
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Синхронизация не выполнена");
+      client.claudeSyncStatus().then(setClaudeSync).catch(() => undefined);
+    } finally {
+      setClaudeSyncBusy(false);
     }
   }
 
@@ -1468,18 +1517,45 @@ export default function SettingsPage() {
               </strong>
               {docCounts ? ` · ${docCounts.source === "server" ? "сервер" : "этот компьютер"}` : ""}
             </p>
-            <p className="settings-field-help mt-2">
-              Синхронизация с папкой Claude Code на этом компьютере — один раз из папки Chronicum:
-            </p>
-            <pre className="settings-ide-rule break-all whitespace-pre-wrap">{AGENT_SYNC_SETUP}</pre>
-            <div className="settings-ide-actions mt-3">
-              <button type="button" className="settings-btn" onClick={() => copyText("sync", AGENT_SYNC_SETUP)}>
-                {copied === "sync" ? "Скопировано" : "Скопировать команды"}
-              </button>
-              <button type="button" className="settings-btn" onClick={() => copyText("rule", IDE_RULE)}>
-                {copied === "rule" ? "Правило скопировано" : "Правило для агента"}
+          </div>
+
+          {claudeSync && claudeSync.unavailable_reason !== "server" && (
+            <div className="settings-toggle-row">
+              <div>
+                <p className="settings-field-label">
+                  Синхронизировать Claude на этом компьютере
+                  <Tip text="Chronicum держит папку Claude Code (скиллы и правила) в синхроне с облаком: при запуске, каждые 10 минут и по кнопке. Если правка была и здесь, и в облаке, побеждает облако, а ваша версия сохраняется в .chronicum-conflicts." />
+                </p>
+                <p className="settings-field-help">{claudeSyncLine(claudeSync)}</p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={claudeSync.enabled}
+                aria-label="Синхронизировать Claude на этом компьютере"
+                className="settings-switch"
+                data-on={claudeSync.enabled}
+                disabled={claudeSyncBusy || (!claudeSync.available && !claudeSync.enabled)}
+                onClick={() => void toggleClaudeSync(!claudeSync.enabled)}
+              >
+                <span className="settings-switch-knob" />
               </button>
             </div>
+          )}
+          <div className="settings-ide-actions mt-3">
+            {claudeSync?.enabled && claudeSync.available && (
+              <button
+                type="button"
+                className="settings-btn primary"
+                disabled={claudeSyncBusy || claudeSync.running}
+                onClick={() => void runClaudeSyncNow()}
+              >
+                {claudeSyncBusy || claudeSync.running ? "Синхронизирую…" : "Синхронизировать сейчас"}
+              </button>
+            )}
+            <button type="button" className="settings-btn" onClick={() => copyText("rule", IDE_RULE)}>
+              {copied === "rule" ? "Правило скопировано" : "Правило для агента"}
+            </button>
           </div>
 
           <div className="settings-section-head mt-8">
