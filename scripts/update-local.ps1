@@ -17,11 +17,14 @@
   Messages are ASCII on purpose: Windows PowerShell 5.1 misreads UTF-8 scripts without BOM.
 #>
 param(
-    [ValidateSet("all", "chronicum", "skills", "mcp")]
     [string[]]$What = @("all"),
     [switch]$DryRun
 )
 $ErrorActionPreference = "Stop"
+# "powershell -File ... -What skills,mcp" passes one string: split it here.
+$What = @($What | ForEach-Object { $_ -split "[,\s]+" } | Where-Object { $_ } | ForEach-Object { $_.ToLower() })
+$bad = @($What | Where-Object { $_ -notin @("all", "chronicum", "skills", "mcp") })
+if ($bad) { Write-Host "unknown -What: $($bad -join ', ') (use all, chronicum, skills, mcp)"; exit 1 }
 $Root = Split-Path -Parent $PSScriptRoot
 Set-Location $Root
 $venvPython = Join-Path $Root ".venv\Scripts\python.exe"

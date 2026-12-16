@@ -498,6 +498,69 @@ def test_agent_sync_two_devices_edits_conflicts_and_deletes(tmp_path):
     assert list((pc2 / ".chronicum-trash").rglob("SKILL.md"))
 
 
+def test_agent_sync_devices_keep_personal_rules_on_their_own_pc(tmp_path, monkeypatch):
+    sync_mod = _load_agent_sync()
+    cloud = FakeCloud()
+    gets: list[str] = []
+    real_call = cloud.call
+
+    def counting(method, path, body=None, params=None):
+        if method == "GET" and path != "/api/agent-docs":
+            gets.append(path)
+        return real_call(method, path, body, params)
+
+    api = sync_mod.Api("https://chronicum.example", "t")
+    api.call = counting  # type: ignore[method-assign]
+    sam, polina = tmp_path / "sam", tmp_path / "polina"
+
+    def run(pc, device):
+        monkeypatch.setenv("CHRONICUM_DEVICE", device)
+        return sync_mod.sync(api, pc, dry_run=False, push_deletes=False, source="test")
+
+    _write(sam / "rules" / "shared.md", "# Shared\n")
+    _write(sam / "rules" / "paths.md", "# Work on my PC\n")
+    run(sam, "SAM-PC")
+    assert sorted(run(polina, "POLINA-PC")["pulled"]) == ["rule/paths", "rule/shared"]
+
+    # Sam marks the rule as his own: it leaves Polina's PC (to the trash), stays on Sam's
+    _write(sam / "rules" / "paths.md", "---\ndevices: [sam-pc]\n---\n# Work on my PC\n")
+    assert run(sam, "SAM-PC")["pushed"] == ["rule/paths"]
+    r = run(polina, "POLINA-PC")
+    assert r["excluded"] == ["rule/paths"] and not r["pulled"] and not r["errors"]
+    assert not (polina / "rules" / "paths.md").exists()
+    assert list((polina / ".chronicum-trash").rglob("paths.md"))
+    assert (polina / "rules" / "shared.md").exists()
+
+    gets.clear()  # next syncs: nothing to do, and the excluded rule is not downloaded again
+    assert run(polina, "POLINA-PC") == {k: [] for k in r}
+    assert gets == []
+    assert run(sam, "SAM-PC") == {k: [] for k in r}
+    assert (sam / "rules" / "paths.md").exists()
+
+    # Sam edits it: Polina checks it once more, it is still not hers
+    _write(sam / "rules" / "paths.md", "---\ndevices: [sam-pc]\n---\n# Work on my PC, v2\n")
+    run(sam, "SAM-PC")
+    r = run(polina, "POLINA-PC")
+    assert r["excluded"] == ["rule/paths"] and not (polina / "rules" / "paths.md").exists()
+
+    # Shared with both again: it comes back
+    _write(sam / "rules" / "paths.md", "---\ndevices: [SAM-PC, Polina-PC]\n---\n# Both\n")
+    run(sam, "SAM-PC")
+    assert run(polina, "POLINA-PC")["pulled"] == ["rule/paths"]
+    assert (polina / "rules" / "paths.md").read_text().endswith("# Both\n")
+
+
+def test_agent_sync_reads_devices_front_matter():
+    sync_mod = _load_agent_sync()
+    parse = sync_mod.doc_devices
+    assert parse("# no front matter\ndevices: [x]\n") is None
+    assert parse("---\nname: a\n---\nbody") is None
+    assert parse("---\ndevices: [A-PC, 'b']\n---\n") == ["a-pc", "b"]
+    assert parse("---\nname: a\ndevices: A-PC, B\ndescription: d\n---\n") == ["a-pc", "b"]
+    assert parse("---\ndevices:\n  - A-PC\n  - b\nname: x\n---\n") == ["a-pc", "b"]
+    assert parse("﻿---\ndevices: [one]\n---\n") == ["one"]
+
+
 def test_agent_sync_without_token_does_not_break_a_session(tmp_path, monkeypatch, capsys):
     sync_mod = _load_agent_sync()
     monkeypatch.delenv("CHRONICUM_TOKEN", raising=False)

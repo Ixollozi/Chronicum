@@ -93,7 +93,7 @@ async def set_enabled(session: AsyncSession, enabled: bool) -> None:
 
 def _summary(report: dict[str, list[str]]) -> dict[str, Any]:
     return {k: len(v) for k, v in report.items()} | {
-        "changed": [x for k in ("pulled", "pushed", "conflicts", "trashed") for x in report.get(k, [])][:30],
+        "changed": [x for k in ("pulled", "pushed", "conflicts", "trashed", "excluded") for x in report.get(k, [])][:30],
         "errors": report.get("errors", [])[:10],
     }
 

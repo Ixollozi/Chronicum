@@ -23,6 +23,9 @@ Rules of the sync (safe by default):
   * changed on both sides -> the cloud copy wins, your local copy is kept in ~/.claude/.chronicum-conflicts/;
   * deleted in the cloud and untouched here -> moved to ~/.claude/.chronicum-trash/ (not erased);
   * deleted here -> NOT deleted in the cloud (it comes back) unless you pass --push-deletes.
+  * a rule or skill whose front matter says `devices: [PC-NAME, ...]` lands only on those computers
+    (Windows computer name, case ignored; override with CHRONICUM_DEVICE). Elsewhere it is not
+    downloaded, and a copy that is already there goes to ~/.claude/.chronicum-trash/.
 Only text files are synced; binaries, node_modules, caches and folders starting with "_" or "." are skipped.
 Standard library only, so it runs with any Python 3.10+.
 """
@@ -84,6 +87,42 @@ def write_text(path: Path, text: str) -> None:
     tmp = path.with_name(path.name + ".chronicum-tmp")
     tmp.write_bytes(text.encode("utf-8"))  # bytes: keep line endings exactly as stored
     os.replace(tmp, path)
+
+
+def this_device() -> str:
+    return (os.environ.get("CHRONICUM_DEVICE") or platform.node() or "").strip().lower()
+
+
+def doc_devices(content: str) -> list[str] | None:
+    """`devices:` from YAML front matter: `[A, B]`, `A, B` or a `- A` list. None = every device."""
+    lines = content.lstrip("﻿").splitlines()
+    if not lines or lines[0].strip() != "---":
+        return None
+    found: list[str] | None = None
+    for i, line in enumerate(lines[1:], start=1):
+        if line.strip() == "---":
+            break
+        if not line.lower().startswith("devices:"):
+            continue
+        value = line.split(":", 1)[1].strip()
+        if value:
+            found = [v.strip().strip("\"'") for v in value.strip("[]").split(",")]
+        else:
+            found = []
+            for item in lines[i + 1 :]:
+                s = item.strip()
+                if not s.startswith("- "):
+                    break
+                found.append(s[2:].strip().strip("\"'"))
+        break
+    if found is None:
+        return None
+    return [d.lower() for d in found if d]
+
+
+def allowed_here(content: str) -> bool:
+    devices = doc_devices(content)
+    return devices is None or this_device() in devices
 
 
 @dataclass
@@ -312,7 +351,8 @@ def env_sync_credentials() -> tuple[str, str] | None:
 
 def sync(api: Api, claude: Path, *, dry_run: bool, push_deletes: bool, source: str) -> dict[str, list[str]]:
     report: dict[str, list[str]] = {
-        "pulled": [], "pushed": [], "conflicts": [], "trashed": [], "deleted_in_cloud": [], "skipped_files": [], "errors": []
+        "pulled": [], "pushed": [], "conflicts": [], "trashed": [], "excluded": [], "deleted_in_cloud": [],
+        "skipped_files": [], "errors": []
     }
     status, data = api.call("GET", "/api/agent-docs", params={"since": "1970-01-01T00:00:00+00:00"})
     if status != 200 or not isinstance(data, dict):
@@ -324,7 +364,21 @@ def sync(api: Api, claude: Path, *, dry_run: bool, push_deletes: bool, source: s
     if state.get("server") and state.get("server") != api.base:
         state = {}  # another server: start fresh, nothing is deleted on either side
     known: dict[str, str] = dict(state.get("items") or {})
+    # Cloud docs meant for other devices, by content hash: not downloaded again until they change.
+    excluded: dict[str, str] = dict(state.get("excluded") or {})
     local = scan_local(claude)
+
+    def exclude(key: str, cloud_hash: str) -> None:
+        """Not for this device: keep it out, move a local copy to the trash (recoverable)."""
+        kind, name = key.split("/", 1)
+        if not dry_run:
+            excluded[key] = cloud_hash
+            known.pop(key, None)
+            target = local_path(claude, kind, name)
+            if target.exists():
+                stash(claude, ".chronicum-trash", kind, name)
+                shutil.rmtree(target) if target.is_dir() else target.unlink()
+        report["excluded"].append(key)
 
     def pull(key: str) -> None:
         kind, name = key.split("/", 1)
@@ -332,6 +386,10 @@ def sync(api: Api, claude: Path, *, dry_run: bool, push_deletes: bool, source: s
         if st != 200 or not isinstance(doc, dict):
             report["errors"].append(f"{key}: download HTTP {st}")
             return
+        if not allowed_here(doc["content"]):
+            exclude(key, doc["content_hash"])
+            return
+        excluded.pop(key, None)
         if not dry_run:
             write_local(claude, kind, name, doc["content"], dict(doc.get("files") or {}))
             known[key] = doc["content_hash"]
@@ -366,6 +424,13 @@ def sync(api: Api, claude: Path, *, dry_run: bool, push_deletes: bool, source: s
         if d is not None and d.skipped:
             report["skipped_files"].extend(f"{key}/{p}" for p in d.skipped)
         try:
+            if r_live and excluded.get(key) == r["content_hash"]:
+                if d is not None:
+                    exclude(key, r["content_hash"])  # a stale copy came back (e.g. restored by hand)
+                continue
+            if r_live and d is not None and d.hash == r["content_hash"] and not allowed_here(d.content):
+                exclude(key, r["content_hash"])
+                continue
             if d is None:
                 if not r_live:
                     known.pop(key, None)
@@ -412,6 +477,7 @@ def sync(api: Api, claude: Path, *, dry_run: bool, push_deletes: bool, source: s
             {
                 "server": api.base,
                 "items": known,
+                "excluded": {k: v for k, v in excluded.items() if k in remote},
                 "last_sync": datetime.now(timezone.utc).isoformat(),
                 "disabled": bool(load_state(claude).get("disabled")),
             },
@@ -533,7 +599,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     label = "Будет сделано (dry-run)" if args.dry_run else "Синхронизировано"
     print(f"{label}: {base}")
-    for k in ("pulled", "pushed", "conflicts", "trashed", "deleted_in_cloud", "errors"):
+    for k in ("pulled", "pushed", "conflicts", "trashed", "excluded", "deleted_in_cloud", "errors"):
         if report[k]:
             print(f"  {k}: {len(report[k])} — {', '.join(report[k][:20])}{' …' if len(report[k]) > 20 else ''}")
     if report["skipped_files"]:

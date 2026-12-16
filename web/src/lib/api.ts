@@ -743,6 +743,7 @@ export type ClaudeSyncStatus = {
     pushed: number;
     conflicts: number;
     trashed: number;
+    excluded?: number;
     changed: string[];
     errors: string[];
   } | null;

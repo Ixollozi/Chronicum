@@ -188,6 +188,7 @@ function claudeSyncLine(st: ClaudeSyncStatus): string {
         r.pushed ? `отправлено ${r.pushed}` : "",
         r.conflicts ? `конфликтов ${r.conflicts}` : "",
         r.trashed ? `в корзину ${r.trashed}` : "",
+        r.excluded ? `не для этого ПК ${r.excluded}` : "",
       ].filter(Boolean)
     : [];
   return `Синхронизировано ${when}${parts.length ? ` · ${parts.join(", ")}` : " · всё совпадает"}`;
