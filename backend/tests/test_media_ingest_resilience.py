@@ -264,16 +264,15 @@ async def test_tiktok_video_missing_audio_upgrades_via_tikwm(tmp_path, monkeypat
         "_sync_probe_has_audio",
         lambda p: p == str(tw_video),
     )
-    monkeypatch.setattr(
-        tiktok_mod,
-        "download_tiktok_tikwm",
-        lambda url, out_dir, want_video=True: MediaBundle(
-            title="TikWM Clip",
-            duration=120.0,
-            video_paths=[str(tw_video)],
-            caption="",
-        ),
-    )
+    calls = []
+
+    def fake_tikwm(url, out_dir, want_video=True, **_kw):
+        calls.append(url)
+        if len(calls) == 1:
+            raise RuntimeError("tikwm temporarily down")
+        return MediaBundle(title="TikWM Clip", duration=120.0, video_paths=[str(tw_video)], caption="")
+
+    monkeypatch.setattr(tiktok_mod, "download_tiktok_tikwm", fake_tikwm)
 
     bundle = await yt_mod.download_media_bundle(
         "https://www.tiktok.com/@sapargalikz/video/7704862806654323976",

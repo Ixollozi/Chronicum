@@ -216,7 +216,13 @@ def _post_tikwm_once(
             return resp.json()
 
 
-def fetch_tiktok_tikwm(url: str, *, timeout: float = 30.0, proxy: str | None = None) -> dict:
+def fetch_tiktok_tikwm(
+    url: str,
+    *,
+    timeout: float = 30.0,
+    proxy: str | None = None,
+    attempts: int = 3,
+) -> dict:
     """Fetch TikTok photo/video metadata & direct CDN URLs via TikWM JSON API.
 
     Serialized with a module lock + 1.5s pacing because TikWM's free API enforces
@@ -232,7 +238,7 @@ def fetch_tiktok_tikwm(url: str, *, timeout: float = 30.0, proxy: str | None = N
         "Accept": "application/json, text/plain, */*",
     }
     last_err = "tikwm empty response"
-    for attempt in range(3):
+    for attempt in range(attempts):
         with _TIKWM_LOCK:
             wait = _TIKWM_MIN_INTERVAL_SEC - (time.monotonic() - _TIKWM_LAST_CALL)
             if wait > 0:
@@ -242,7 +248,7 @@ def fetch_tiktok_tikwm(url: str, *, timeout: float = 30.0, proxy: str | None = N
                 payload = _post_tikwm_once(url, timeout=timeout, headers=headers, proxy=proxy_url)
             except Exception as exc:
                 last_err = str(exc) or exc.__class__.__name__
-                if attempt < 2:
+                if attempt < attempts - 1:
                     time.sleep(1.5)
                     continue
                 raise RuntimeError(f"tikwm request failed: {last_err}") from exc
@@ -253,11 +259,175 @@ def fetch_tiktok_tikwm(url: str, *, timeout: float = 30.0, proxy: str | None = N
             return payload["data"]
         msg = str((payload or {}).get("msg") or "unknown error")
         last_err = f"tikwm code={payload.get('code') if isinstance(payload, dict) else '?'}: {msg}"
-        if attempt < 2 and ("limit" in msg.lower() or "busy" in msg.lower() or "try again" in msg.lower()):
+        if attempt < attempts - 1 and ("limit" in msg.lower() or "busy" in msg.lower() or "try again" in msg.lower()):
             time.sleep(1.6)
             continue
         break
     raise RuntimeError(last_err)
+
+
+_CONTENT_RANGE_RE = re.compile(r"bytes\s+(\d+)-\d+/(\d+|\*)", re.I)
+# A healthy clip is 4-12 MB. On flaky links a fresh connection is usually far faster than
+# waiting out a stalled one, so reconnect early and resume from the bytes already on disk.
+_STREAM_CONNECT_TIMEOUT_SEC = 10.0
+_STREAM_STALL_TIMEOUT_SEC = 12.0
+_STREAM_MIN_SPEED_BPS = 16 * 1024
+_STREAM_SPEED_WINDOW_SEC = 10.0
+_STREAM_TOTAL_TIMEOUT_SEC = 240.0
+_STREAM_MAX_IDLE_ATTEMPTS = 2
+_STREAM_MIN_FILE_BYTES = 4096
+
+
+class _SlowStreamError(RuntimeError):
+    """Connection is alive but too slow to be worth keeping."""
+
+
+class _IncompleteStreamError(RuntimeError):
+    """Server closed the stream before the announced size arrived."""
+
+
+def _stream_once(client, url: str, part: Path, state: dict, *, deadline: float) -> None:
+    """One GET that appends to `part`; returns only when the file is complete.
+
+    `state` keeps `total` and `etag` between attempts so a resumed download can never
+    glue together two different files.
+    """
+    have = part.stat().st_size if part.exists() else 0
+    # Byte offsets are only meaningful without transport compression.
+    headers = {"Accept-Encoding": "identity"}
+    if have:
+        headers["Range"] = f"bytes={have}-"
+        if state.get("etag"):
+            headers["If-Range"] = state["etag"]
+    with client.stream("GET", url, headers=headers) as resp:
+        if resp.status_code == 416:
+            part.unlink(missing_ok=True)
+            state.clear()
+            raise _IncompleteStreamError("сервер отклонил докачку, начинаю заново")
+        resp.raise_for_status()
+
+        total: int | None = None
+        resumed = False
+        if resp.status_code == 206:
+            match = _CONTENT_RANGE_RE.match(resp.headers.get("content-range") or "")
+            start = int(match.group(1)) if match else -1
+            total = int(match.group(2)) if match and match.group(2) != "*" else None
+            known = state.get("total")
+            if start != have or (known and total and known != total):
+                part.unlink(missing_ok=True)
+                state.clear()
+                raise _IncompleteStreamError("сервер вернул другой фрагмент, начинаю заново")
+            total = total or known
+            resumed = have > 0
+        else:
+            length = resp.headers.get("content-length") or ""
+            total = int(length) if length.isdigit() else None
+        state["total"] = total
+        etag = resp.headers.get("etag") or ""
+        # Weak validators are not allowed in If-Range.
+        state["etag"] = etag if etag and not etag.startswith("W/") else ""
+
+        size = have if resumed else 0
+        window_start, window_size = time.monotonic(), size
+        with part.open("ab" if resumed else "wb") as fh:
+            for chunk in resp.iter_raw():
+                fh.write(chunk)
+                size += len(chunk)
+                now = time.monotonic()
+                if total and size >= total:
+                    break
+                if now >= deadline:
+                    raise _SlowStreamError("истекло общее время скачивания")
+                elapsed = now - window_start
+                if elapsed >= _STREAM_SPEED_WINDOW_SEC:
+                    speed = (size - window_size) / elapsed
+                    if speed < _STREAM_MIN_SPEED_BPS:
+                        raise _SlowStreamError(f"слишком медленно: {speed / 1024:.1f} КБ/с")
+                    window_start, window_size = now, size
+    if total and size != total:
+        if size > total:
+            part.unlink(missing_ok=True)
+            state.clear()
+        raise _IncompleteStreamError(f"получено {size} из {total} байт")
+
+
+def _download_video_resumable(
+    urls: list[str],
+    dest: Path,
+    *,
+    headers: dict[str, str],
+    proxy: str = "",
+    total_timeout: float = _STREAM_TOTAL_TIMEOUT_SEC,
+) -> None:
+    """Download the first working URL into `dest`, resuming after stalls and drops.
+
+    A URL is kept while it makes progress; each URL has its own partial file because
+    play / hdplay / wmplay are different encodes.
+    """
+    import httpx
+
+    deadline = time.monotonic() + total_timeout
+    last_err: Exception | None = None
+    parts: list[Path] = []
+    try:
+        for idx, url in enumerate(urls):
+            validate_public_http_url_sync(url)
+            part = dest.with_name(f"{dest.name}.{idx}.part")
+            parts.append(part)
+            state: dict = {}
+            idle = 0
+            attempt = 0
+            while idle < _STREAM_MAX_IDLE_ATTEMPTS and time.monotonic() < deadline:
+                attempt += 1
+                before = part.stat().st_size if part.exists() else 0
+                try:
+                    # New client per attempt: a stalled pooled connection must not be reused.
+                    with httpx.Client(
+                        **guarded_sync_client_kwargs(
+                            follow_redirects=True,
+                            timeout=httpx.Timeout(
+                                connect=_STREAM_CONNECT_TIMEOUT_SEC,
+                                read=_STREAM_STALL_TIMEOUT_SEC,
+                                write=_STREAM_CONNECT_TIMEOUT_SEC,
+                                pool=_STREAM_CONNECT_TIMEOUT_SEC,
+                            ),
+                            headers=headers,
+                            **({"proxy": proxy} if proxy else {}),
+                        )
+                    ) as client:
+                        _stream_once(client, url, part, state, deadline=deadline)
+                    size = part.stat().st_size
+                    if size <= _STREAM_MIN_FILE_BYTES:
+                        raise RuntimeError(f"файл слишком маленький: {size} байт")
+                    part.replace(dest)
+                    return
+                except Exception as exc:
+                    last_err = exc
+                    after = part.stat().st_size if part.exists() else 0
+                    log.warning(
+                        "tiktok_tikwm_video_stream_failed",
+                        url=url[:80],
+                        attempt=attempt,
+                        have_kb=after // 1024,
+                        error=(str(exc) or exc.__class__.__name__)[:180],
+                    )
+                    if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code < 500:
+                        break  # expired or forbidden link: retrying it cannot help
+                    if after > before:
+                        idle = 0
+                    else:
+                        idle += 1
+                        time.sleep(0.5)
+            if time.monotonic() >= deadline:
+                break
+    finally:
+        for part in parts:
+            try:
+                part.unlink(missing_ok=True)
+            except OSError:
+                pass
+    reason = (str(last_err) or last_err.__class__.__name__) if last_err else "нет рабочих ссылок"
+    raise RuntimeError(f"TikTok video (tikwm): не удалось скачать видео ({reason})")
 
 
 def _download_image_urls(
@@ -330,13 +500,12 @@ def download_tiktok_tikwm(
     timeout: float = 30.0,
     total_timeout: float = 90.0,
     proxy: str | None = None,
+    api_attempts: int = 3,
 ) -> MediaBundle:
     """Download TikTok photo carousel or muxed video+audio via TikWM API."""
-    import httpx
-
     proxy_url = _effective_proxy(proxy)
     out_dir.mkdir(parents=True, exist_ok=True)
-    data = fetch_tiktok_tikwm(url, timeout=timeout, proxy=proxy_url)
+    data = fetch_tiktok_tikwm(url, timeout=timeout, proxy=proxy_url, attempts=api_attempts)
 
     raw_title = str(data.get("title") or "").strip()
     author = data.get("author") if isinstance(data.get("author"), dict) else {}
@@ -380,45 +549,19 @@ def download_tiktok_tikwm(
     item_id = m_id.group(1) if m_id else str(data.get("id") or "video")
     dest = out_dir / f"tikwm_{item_id}.mp4"
     headers = {"User-Agent": _CHROME_UA, "Referer": "https://www.tikwm.com/"}
-    last_err: Exception | None = None
-    for v_url in video_urls:
-        try:
-            validate_public_http_url_sync(v_url)
-            with httpx.Client(
-                **guarded_sync_client_kwargs(
-                    follow_redirects=True,
-                    timeout=httpx.Timeout(connect=15.0, read=60.0, write=15.0, pool=15.0),
-                    headers=headers,
-                    **({"proxy": proxy_url} if proxy_url else {}),
-                )
-            ) as client:
-                with client.stream("GET", v_url) as resp:
-                    resp.raise_for_status()
-                    with dest.open("wb") as fh:
-                        for chunk in resp.iter_bytes(chunk_size=131072):
-                            if chunk:
-                                fh.write(chunk)
-            if dest.exists() and dest.stat().st_size > 4096:
-                log.info(
-                    "tiktok_tikwm_video_ok",
-                    path=str(dest),
-                    size_kb=dest.stat().st_size // 1024,
-                    duration=duration,
-                )
-                return MediaBundle(
-                    title=title,
-                    duration=duration,
-                    video_paths=[str(dest)],
-                    caption=caption,
-                )
-        except Exception as e:
-            last_err = e
-            log.warning("tiktok_tikwm_video_stream_failed", url=v_url[:80], error=str(e)[:180])
-            try:
-                dest.unlink(missing_ok=True)
-            except OSError:
-                pass
-    raise RuntimeError(f"TikTok video (tikwm): не удалось скачать видео ({last_err})")
+    _download_video_resumable(video_urls, dest, headers=headers, proxy=proxy_url)
+    log.info(
+        "tiktok_tikwm_video_ok",
+        path=str(dest),
+        size_kb=dest.stat().st_size // 1024,
+        duration=duration,
+    )
+    return MediaBundle(
+        title=title,
+        duration=duration,
+        video_paths=[str(dest)],
+        caption=caption,
+    )
 
 
 def download_tiktok_images(

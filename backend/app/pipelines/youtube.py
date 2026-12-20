@@ -610,9 +610,12 @@ def _ytdlp_bundle(
         path = mp4
     elif not Path(path).exists():
         vid = info.get("id") or ""
-        hits = sorted(out_dir.glob(f"{vid}.*"), key=lambda p: p.stat().st_mtime, reverse=True)
-        if hits:
-            path = str(hits[0])
+        hits = sorted(out_dir.glob(f"{vid}*.*"), key=lambda p: p.stat().st_mtime, reverse=True)
+        # ignoreerrors=True hides a dropped download: only a .part is left behind.
+        hits = [h for h in hits if h.suffix.lower() not in {".part", ".ytdl"}]
+        if not hits:
+            raise RuntimeError("yt-dlp не докачал файл")
+        path = str(hits[0])
     suffix = Path(path).suffix.lower()
     if suffix in {".jpg", ".jpeg", ".png", ".webp"}:
         return MediaBundle(title=title, image_paths=[path], caption=caption)
@@ -747,6 +750,28 @@ async def download_media_bundle(url: str, *, label: str = "media") -> MediaBundl
             except Exception as exc:
                 log.warning("tiktok_photo_direct_failed", url=url[:120], error=str(exc)[:220])
 
+        # TikTok blocks yt-dlp most of the time (30-80 s wasted per clip), while TikWM returns
+        # a ready muxed MP4. Try it first and keep yt-dlp as the fallback.
+        tikwm_first_err: Exception | None = None
+        silent_bundle: MediaBundle | None = None
+        if is_tt and not is_tt_photo:
+            from app.pipelines.tiktok import download_tiktok_tikwm
+
+            try:
+                first = download_tiktok_tikwm(
+                    url, out_dir, want_video=True, timeout=15.0, api_attempts=2, **proxy_kw
+                )
+                if first.image_paths or (
+                    first.video_paths and _sync_probe_has_audio(first.video_paths[0]) is not False
+                ):
+                    return first
+                # No audio track: yt-dlp may have one; otherwise the clip really is silent.
+                silent_bundle = first if first.video_paths else None
+                tikwm_first_err = RuntimeError("видео без звуковой дорожки")
+            except Exception as exc:
+                tikwm_first_err = exc
+                log.warning("tiktok_tikwm_first_failed", url=url[:120], error=str(exc)[:200])
+
         try:
             bundle = _ytdlp_bundle(
                 ytdlp_url,
@@ -769,6 +794,8 @@ async def download_media_bundle(url: str, *, label: str = "media") -> MediaBundl
                         bundle.video_paths = []
                     bundle = _merge_tiktok_images(bundle, url, out_dir, cookies, **proxy_kw)
                 elif bundle.video_paths and _sync_probe_has_audio(bundle.video_paths[0]) is False:
+                    if silent_bundle is not None:
+                        return silent_bundle
                     # yt-dlp sometimes grabs a video-only HEVC stream on TikTok; try TikWM muxed MP4
                     from app.pipelines.tiktok import download_tiktok_tikwm
 
@@ -818,15 +845,17 @@ async def download_media_bundle(url: str, *, label: str = "media") -> MediaBundl
                         "Загрузи cookies.txt в Настройках → Режимы → Cookies. " + hint
                     ) from e2
             if is_tt:
+                if silent_bundle is not None:
+                    return silent_bundle
                 from app.pipelines.tiktok import download_tiktok_images, download_tiktok_tikwm
 
-                tikwm_err = None
-                try:
-                    return download_tiktok_tikwm(url, out_dir, want_video=not is_tt_photo, **proxy_kw)
-                except Exception as e_tw:
-                    tikwm_err = e_tw
-                    log.warning("tiktok_tikwm_fallback_failed", error=str(e_tw)[:200])
+                tikwm_err = tikwm_first_err
                 if is_tt_photo:
+                    try:
+                        return download_tiktok_tikwm(url, out_dir, want_video=False, **proxy_kw)
+                    except Exception as e_tw:
+                        tikwm_err = e_tw
+                        log.warning("tiktok_tikwm_fallback_failed", error=str(e_tw)[:200])
                     try:
                         return download_tiktok_images(url, out_dir, cookies_file=cookies, **proxy_kw)
                     except Exception as e2:
