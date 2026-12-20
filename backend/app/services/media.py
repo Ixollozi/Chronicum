@@ -493,6 +493,89 @@ async def split_audio_chunks(
     return chunks
 
 
+def _frame_file_ok(path: str) -> bool:
+    """True when the file is a readable, non-blank frame."""
+    p = Path(path)
+    if not p.exists() or p.stat().st_size < 1500:
+        return False
+    try:
+        import cv2
+        import numpy as np
+
+        img = cv2.imread(path)
+        if img is None:
+            return False
+        # Reject near-black / near-white empty frames
+        mean = float(np.mean(img))
+        std = float(np.std(img))
+        if mean < 8 and std < 6:
+            return False
+        if mean > 248 and std < 6:
+            return False
+        return True
+    except Exception:
+        return p.stat().st_size > 4000
+
+
+# One pass decodes the whole file, so on longer videos per-frame seeking is faster
+# (measured: 118 s 2.0 vs 2.2 s, 322 s 6.8 vs 4.5 s, 722 s 20.9 vs 5.9 s).
+BATCH_FRAMES_MAX_DURATION = 180.0
+
+
+async def extract_frames_at(video_path: str, targets: list[tuple[float, str]]) -> set[str]:
+    """Grab many frames in one ffmpeg pass: for each time, the first frame at or after it.
+
+    That is the same frame ``extract_frame_at`` gets by seeking. Returns the paths that
+    were written and look usable; the caller falls back to ``extract_frame_at`` for the rest.
+    """
+    if not targets:
+        return set()
+    ordered = sorted(targets)
+    times = [max(0.0, t) for t, _ in ordered]
+    # A frame is picked when it is the first one to reach a requested time. Half a
+    # millisecond of slack keeps a frame that sits exactly on it (59.2 stored as 59.19999).
+    marks = [f"{t - 0.0005:.4f}" for t in times]
+    expr = "+".join(f"gte(t,{m})*(isnan(prev_t)+lt(prev_t,{m}))" for m in marks)
+    with tempfile.TemporaryDirectory(prefix="chronicum_frames_") as tmp:
+        # ffmpeg before 5.1 (Ubuntu 22.04) knows this option only as -vsync.
+        for passthrough in (("-fps_mode", "passthrough"), ("-vsync", "passthrough")):
+            result = await run_cmd(
+                [
+                    ffmpeg_exe(), "-y", "-hide_banner", "-i", video_path,
+                    "-map", "0:v:0", "-vf", f"select='{expr}',showinfo",
+                    *passthrough, "-q:v", "2", str(Path(tmp) / "%05d.jpg"),
+                ],
+                timeout=300,
+            )
+            if result.returncode == 0 or "fps_mode" not in (result.stderr or ""):
+                break
+        if result.returncode != 0:
+            log.warning("batch_frames_failed", error=clean_ffmpeg_error(result.stderr or ""))
+            return set()
+        pts = [float(m.group(1)) for m in _PTS_TIME_RE.finditer(result.stderr or "")]
+        files = sorted(Path(tmp).glob("*.jpg"))
+        if len(files) != len(pts):
+            log.warning("batch_frames_mismatch", files=len(files), timestamps=len(pts))
+            return set()
+
+        def _collect() -> set[str]:
+            done: set[str] = set()
+            k = 0
+            for t, (_, out_path) in zip(times, ordered):
+                # 1 ms slack: showinfo and the expression round differently.
+                while k < len(pts) and pts[k] < t - 0.001:
+                    k += 1
+                if k >= len(pts):
+                    break
+                if _frame_file_ok(str(files[k])):
+                    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(files[k], out_path)
+                    done.add(out_path)
+            return done
+
+        return await asyncio.to_thread(_collect)
+
+
 async def extract_frame_at(video_path: str, t_sec: float, out_path: str) -> bool:
     """Grab one frame via bundled/system ffmpeg, else OpenCV. Retries nearby timestamps."""
     Path(out_path).parent.mkdir(parents=True, exist_ok=True)
@@ -505,28 +588,6 @@ async def extract_frame_at(video_path: str, t_sec: float, out_path: str) -> bool
 
     ff = ffmpeg_exe()
 
-    def _file_ok(path: str) -> bool:
-        p = Path(path)
-        if not p.exists() or p.stat().st_size < 1500:
-            return False
-        try:
-            import cv2
-            import numpy as np
-
-            img = cv2.imread(path)
-            if img is None:
-                return False
-            # Reject near-black / near-white empty frames
-            mean = float(np.mean(img))
-            std = float(np.std(img))
-            if mean < 8 and std < 6:
-                return False
-            if mean > 248 and std < 6:
-                return False
-            return True
-        except Exception:
-            return p.stat().st_size > 4000
-
     async def _ffmpeg(t: float) -> bool:
         # Fast seek first, then accurate
         for args in (
@@ -534,7 +595,7 @@ async def extract_frame_at(video_path: str, t_sec: float, out_path: str) -> bool
             [ff, "-y", "-i", video_path, "-ss", str(t), "-frames:v", "1", "-q:v", "2", out_path],
         ):
             result = await run_cmd(args, timeout=180)
-            if result.returncode == 0 and await asyncio.to_thread(_file_ok, out_path):
+            if result.returncode == 0 and await asyncio.to_thread(_frame_file_ok, out_path):
                 return True
             try:
                 Path(out_path).unlink(missing_ok=True)
@@ -573,7 +634,7 @@ async def extract_frame_at(video_path: str, t_sec: float, out_path: str) -> bool
         if not ok or frame is None:
             return False
         ok_w = bool(cv2.imwrite(out_path, frame, [int(cv2.IMWRITE_JPEG_QUALITY), 90]))
-        return ok_w and _file_ok(out_path)
+        return ok_w and _frame_file_ok(out_path)
 
     for t in candidates:
         try:

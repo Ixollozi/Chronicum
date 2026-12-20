@@ -12,8 +12,10 @@ from pathlib import Path
 from app.config import get_settings
 from app.logging_setup import get_logger
 from app.services.media import (
+    BATCH_FRAMES_MAX_DURATION,
     detect_scene_timestamps,
     extract_frame_at,
+    extract_frames_at,
     has_video_stream,
     probe_duration_seconds,
     score_frame_file,
@@ -346,13 +348,18 @@ async def build_screen_atlas(
         max_total=max(max_frames, len(grid_ts) + min(12, len(scene_ts))),
     )
 
+    targets = [
+        (t, str(out / f"frame_{i:04d}_t{int(t)}.jpg")) for i, t in enumerate(timestamps)
+    ]
+    ready: set[str] = set()
+    if 0 < dur <= BATCH_FRAMES_MAX_DURATION:
+        ready = await extract_frames_at(vpath, targets)
+
     sem = asyncio.Semaphore(concurrency)
 
-    async def _process_one(idx: int, t_val: float) -> AtlasFrame | None:
+    async def _process_one(t_val: float, fpath: str) -> AtlasFrame | None:
         async with sem:
-            fname = f"frame_{idx:04d}_t{int(t_val)}.jpg"
-            fpath = str(out / fname)
-            ok = await extract_frame_at(vpath, t_val, fpath)
+            ok = fpath in ready or await extract_frame_at(vpath, t_val, fpath)
             if not ok:
                 return None
             raw_ocr = await asyncio.to_thread(_ocr_image, fpath)
@@ -376,7 +383,7 @@ async def build_screen_atlas(
                 return None
             return AtlasFrame(t_sec=float(t_val), text=text, score=float(score), path=fpath)
 
-    results = await asyncio.gather(*(_process_one(i, t) for i, t in enumerate(timestamps)))
+    results = await asyncio.gather(*(_process_one(t, p) for t, p in targets))
     ranked = [fr for fr in results if fr is not None]
 
     # Dedupe near-identical OCR within 1.6s — keep higher score

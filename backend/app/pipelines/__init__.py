@@ -314,41 +314,58 @@ async def _extract_video_pipeline(
                 text = hint or title or "Видео без аудиодорожки"
         return text, title, total_duration, audio_sec, primary_video
 
+    # Screen reading (CPU) and speech recognition (network) do not depend on each other.
+    out_atlas = atlas_dir or str(Path(primary_video).with_name(Path(primary_video).stem + "_atlas"))
+    atlas_task = asyncio.create_task(
+        build_screen_atlas(
+            primary_video,
+            out_atlas,
+            duration=total_duration,
+            source_type=source_type,
+            keep_top_n=24,
+        )
+    )
+
     chunks = []
     audio_sec = 0.0
     speech_weak_any = False
     no_audio_any = False
-    for vi, vp in enumerate(video_paths, 1):
-        audio_for_asr = await _extract_audio_safe(vp)
-        if audio_for_asr is None:
-            no_audio_any = True
-            log.info("video_no_audio_stream_visual_fallback", path=vp, stage="full")
-            continue
-        try:
-            tr, piece, weak = await _transcribe_social_audio(
-                client,
-                audio_for_asr,
-                caption_hint=hint,
-                session=session,
-            )
-        except Exception as asr_err:
-            if _is_no_audio_stream_error(asr_err):
+    try:
+        for vi, vp in enumerate(video_paths, 1):
+            audio_for_asr = await _extract_audio_safe(vp)
+            if audio_for_asr is None:
                 no_audio_any = True
-                log.info(
-                    "video_no_audio_stream_visual_fallback",
-                    path=vp,
-                    stage="full",
-                    error=str(asr_err)[:180],
-                )
+                log.info("video_no_audio_stream_visual_fallback", path=vp, stage="full")
                 continue
-            raise
-        speech_weak_any = speech_weak_any or weak
-        if piece:
-            if len(video_paths) > 1:
-                chunks.append(f"[Видео {vi}]\n{piece}")
-            else:
-                chunks.append(piece)
-        audio_sec += tr.audio_seconds or 0.0
+            try:
+                tr, piece, weak = await _transcribe_social_audio(
+                    client,
+                    audio_for_asr,
+                    caption_hint=hint,
+                    session=session,
+                )
+            except Exception as asr_err:
+                if _is_no_audio_stream_error(asr_err):
+                    no_audio_any = True
+                    log.info(
+                        "video_no_audio_stream_visual_fallback",
+                        path=vp,
+                        stage="full",
+                        error=str(asr_err)[:180],
+                    )
+                    continue
+                raise
+            speech_weak_any = speech_weak_any or weak
+            if piece:
+                if len(video_paths) > 1:
+                    chunks.append(f"[Видео {vi}]\n{piece}")
+                else:
+                    chunks.append(piece)
+            audio_sec += tr.audio_seconds or 0.0
+    except BaseException:
+        atlas_task.cancel()
+        await asyncio.gather(atlas_task, return_exceptions=True)
+        raise
 
     text = "\n\n".join(chunks)
     if speech_weak_any and not text.strip():
@@ -356,17 +373,10 @@ async def _extract_video_pipeline(
     if extra_block:
         text = f"{text}\n\n{extra_block}".strip() if text else extra_block
 
-    out_atlas = atlas_dir or str(Path(primary_video).with_name(Path(primary_video).stem + "_atlas"))
     atlas_frames = []
     fallback_frames: list[str] = []
     try:
-        atlas_frames = await build_screen_atlas(
-            primary_video,
-            out_atlas,
-            duration=total_duration,
-            source_type=source_type,
-            keep_top_n=24,
-        )
+        atlas_frames = await atlas_task
         ocr_block = format_timed_ocr_block(atlas_frames)
         if ocr_block:
             text = f"{text}\n\n{ocr_block}".strip() if text else ocr_block

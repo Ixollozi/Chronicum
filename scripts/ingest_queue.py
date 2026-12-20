@@ -917,7 +917,7 @@ def process_single_url(
     url: str,
     *,
     poll_interval: float = DEFAULT_POLL_INTERVAL,
-    poll_timeout: float = 300.0,
+    poll_timeout: float = 900.0,
     rate_limit_wait: float = DEFAULT_RATE_LIMIT_WAIT,
     max_rate_limit_retries: int = DEFAULT_RATE_LIMIT_RETRIES,
     heartbeat_sec: float = DEFAULT_HEARTBEAT_SEC,
@@ -1355,7 +1355,7 @@ def run_queue(
     max_active: int | None = None,
     backpressure_interval: float = DEFAULT_BACKPRESSURE_INTERVAL,
     poll_interval: float = DEFAULT_POLL_INTERVAL,
-    poll_timeout: float = 300.0,
+    poll_timeout: float = 900.0,
     rate_limit_wait: float = DEFAULT_RATE_LIMIT_WAIT,
     max_rate_limit_retries: int = DEFAULT_RATE_LIMIT_RETRIES,
     max_consecutive_rate_limits: int = DEFAULT_MAX_CONSECUTIVE_RATE_LIMITS,
@@ -1562,7 +1562,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--http-timeout", type=float, default=DEFAULT_HTTP_TIMEOUT, help=f"Hard socket/read timeout per HTTP request in seconds (default: {int(DEFAULT_HTTP_TIMEOUT)})")
     p.add_argument("--poll-interval", type=float, default=DEFAULT_POLL_INTERVAL, help=f"Status poll interval in seconds (default: {int(DEFAULT_POLL_INTERVAL)})")
     p.add_argument("--backpressure-interval", type=float, default=DEFAULT_BACKPRESSURE_INTERVAL, help=f"Backpressure re-check interval when backend active >= concurrency (default: {int(DEFAULT_BACKPRESSURE_INTERVAL)})")
-    p.add_argument("--poll-timeout", type=float, default=300.0, help="Per-item poll timeout in seconds (default: 300)")
+    p.add_argument("--poll-timeout", type=float, default=900.0, help="Per-item poll timeout in seconds (default: 900, same as the server's video job timeout)")
     p.add_argument("--heartbeat", type=float, default=DEFAULT_HEARTBEAT_SEC, help="Poll heartbeat interval in seconds (default: 45)")
     p.add_argument("--delay-min", type=float, default=None, help="Override min pause between items in a slot")
     p.add_argument("--delay-max", type=float, default=None, help="Override max pause between items in a slot")

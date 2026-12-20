@@ -132,6 +132,13 @@ def _rapid_engine():
     return RapidOCR()
 
 
+def _ocr_threads() -> int:
+    """Threads per OCR call; RapidOCR ignores values above the CPU count."""
+    from app.config import get_settings
+
+    return max(1, min(int(get_settings().ocr_threads), os.cpu_count() or 1))
+
+
 @lru_cache
 def _rapid_engine_v3():
     """RapidOCR v3 (PP-OCRv5) with Cyrillic recognition — reads RU slides/screens.
@@ -149,6 +156,7 @@ def _rapid_engine_v3():
             "Rec.model_type": ModelType.MOBILE,
             "Rec.lang_type": LangRec.CYRILLIC,
             "Global.log_level": "error",
+            "EngineConfig.onnxruntime.intra_op_num_threads": _ocr_threads(),
         }
     )
 
