@@ -17,6 +17,8 @@ export type MaterialListItem = {
   processing_stage: string | null;
   trust_level?: "mcp_safe" | "review" | "weak" | string | null;
   analysis_confidence?: number | null;
+  fact_check?: string | null;
+  fact_check_note?: string | null;
   created_at: string | null;
 };
 
@@ -65,6 +67,13 @@ export type MaterialDetail = MaterialListItem & {
   ai_opinion?: string | null;
   ai_opinion_sources?: string[];
   ai_opinion_at?: string | null;
+  contradictions?: { with: string; with_title?: string | null; claim?: string | null }[];
+  fact_check_result?: {
+    mode: "search" | "model";
+    claims: { text: string; verdict: string; note?: string }[];
+    sources: { title: string; url: string }[];
+    checked_at: string;
+  } | null;
   key_moments?: {
     t_sec: number;
     caption: string;
@@ -623,6 +632,10 @@ export const client = {
     api<MaterialDetail>(`/api/materials/${encodeURIComponent(id)}/evaluate`, { method: "POST" }),
   opinion: (id: string) =>
     api<MaterialDetail>(`/api/materials/${encodeURIComponent(id)}/opinion`, { method: "POST" }),
+  factCheck: (id: string, force = false) =>
+    api<MaterialDetail>(`/api/materials/${encodeURIComponent(id)}/fact-check${force ? "?force=true" : ""}`, {
+      method: "POST",
+    }),
   moments: (id: string) =>
     api<MaterialDetail>(`/api/materials/${encodeURIComponent(id)}/moments`, { method: "POST" }),
   momentUrl: (id: string, filename: string) =>

@@ -110,6 +110,8 @@ export function seedMaterialDetailFromListItem(item: MaterialListItem): Material
     ai_opinion: null,
     ai_opinion_sources: [],
     ai_opinion_at: null,
+    contradictions: [],
+    fact_check_result: null,
     key_moments: [],
   };
 }
@@ -149,6 +151,8 @@ export function setCachedMaterialDetail(detail: MaterialDetail) {
       processing_stage: detail.processing_stage,
       trust_level: detail.trust_level,
       analysis_confidence: detail.analysis_confidence,
+      fact_check: detail.fact_check,
+      fact_check_note: detail.fact_check_note,
       created_at: detail.created_at,
     },
     ts: now,

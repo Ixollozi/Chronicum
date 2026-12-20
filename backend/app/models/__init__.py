@@ -240,6 +240,15 @@ class Material(Base):
     search_vector: Mapped[str | None] = mapped_column(Text, nullable=True)
     # Hybrid semantic search + graph similarity vector: {"model": str, "dim": int, "vec": list[float]}
     embedding: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    # Short factual claims of the card; used to find contradictions between cards
+    claims: Mapped[list[Any] | None] = mapped_column(JSON, default=list)
+    self_conflict: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # [{"with": material_id, "with_title", "claim", "checked_at"}] — only confirmed contradictions
+    contradictions: Mapped[list[Any] | None] = mapped_column(JSON, default=list)
+    # Background comparison progress: {"fp", "at", "pairs": {other_id: other_fp}}
+    contradiction_scan: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    # Last Gemini check: {"mode", "claims", "sources", "fp", "checked_at"}
+    fact_check_result: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
 
     category: Mapped[Category | None] = relationship()
     tags: Mapped[list["MaterialTag"]] = relationship(back_populates="material", cascade="all, delete-orphan")

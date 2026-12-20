@@ -4,6 +4,7 @@ import dynamic from "next/dynamic";
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
+import { FactCheckResultView, FactWarnPanel } from "@/components/FactCheck";
 import { MaterialListen } from "@/components/MaterialListen";
 import { StatusPill, ENTRY_KIND_LABEL, cleanMetaPart, formatShortDate } from "@/components/MaterialRow";
 import {
@@ -69,6 +70,7 @@ type SlideId =
   | "links"
   | "evaluation"
   | "opinion"
+  | "facts"
   | "explain"
   | "moments"
   | "raw";
@@ -106,6 +108,7 @@ export default function MaterialPage() {
   const [dir, setDir] = useState<1 | -1>(1);
   const [showScore, setShowScore] = useState(false);
   const [showMore, setShowMore] = useState(false);
+  const [openFacts, setOpenFacts] = useState(false);
   const [touchX, setTouchX] = useState<number | null>(null);
   const [touchY, setTouchY] = useState<number | null>(null);
   const [rawLoading, setRawLoading] = useState(false);
@@ -200,6 +203,7 @@ export default function MaterialPage() {
     if (normalizeMaterialLinks(m.links).length) list.push({ id: "links", label: "Ссылки" });
     if (m.objective_evaluation) list.push({ id: "evaluation", label: "Оценка" });
     if (m.ai_opinion) list.push({ id: "opinion", label: "Мнение" });
+    if (m.fact_check_result) list.push({ id: "facts", label: "Проверка" });
     if (m.detailed_explanation) list.push({ id: "explain", label: "Подробно" });
     if ((m.key_moments?.length ?? 0) > 0) {
       list.push({ id: "moments", label: "Кадры" });
@@ -307,11 +311,27 @@ export default function MaterialPage() {
       setCachedMaterialDetail(updated);
       lastFetchedRef.current = Date.now();
       setM(updated);
+      return true;
     } catch (e) {
       setActionErr(e instanceof Error ? e.message : "Ошибка");
+      return false;
     } finally {
       setBusy(null);
     }
+  }
+
+  // Open the result once its tab exists (tabs are rebuilt after the card updates)
+  useEffect(() => {
+    if (!openFacts) return;
+    const i = slides.findIndex((s) => s.id === "facts");
+    if (i < 0) return;
+    setOpenFacts(false);
+    go(i);
+  }, [openFacts, slides, go]);
+
+  async function checkFacts(force: boolean) {
+    if (!m) return;
+    if (await run("facts", () => client.factCheck(m.id, force))) setOpenFacts(true);
   }
 
   const formattedLoadErr = error ? formatMaterialError(error)?.summary || error : null;
@@ -457,6 +477,11 @@ export default function MaterialPage() {
     case "opinion":
       if (m.ai_opinion) speakParts.push(m.ai_opinion);
       break;
+    case "facts":
+      (m.fact_check_result?.claims || []).forEach((c) => {
+        speakParts.push(c.note ? `${c.text}. ${c.note}` : c.text);
+      });
+      break;
     case "explain":
       if (m.detailed_explanation) speakParts.push(m.detailed_explanation);
       break;
@@ -583,6 +608,8 @@ export default function MaterialPage() {
                   </div>
                 )}
 
+                <FactWarnPanel m={m} />
+
                 {reprocessErr && (
                   <div className="deck-reprocess-warn" role="status">
                     <p className="deck-kicker">
@@ -694,6 +721,15 @@ export default function MaterialPage() {
                 onClick={() => run("opinion", () => client.opinion(m.id))}
               >
                 {busy === "opinion" ? "Думаю…" : "Мнение ИИ"}
+              </button>
+              <button
+                type="button"
+                disabled={!!busy}
+                className="deck-act"
+                title="ИИ сверит факты карточки с интернетом"
+                onClick={() => void checkFacts(false)}
+              >
+                {busy === "facts" ? "Проверяю…" : "Проверить факты"}
               </button>
               <button
                 type="button"
@@ -932,6 +968,19 @@ export default function MaterialPage() {
             <RichText text={m.ai_opinion} className="deck-prose" />
           </div>
         );
+
+      case "facts":
+        return m.fact_check_result ? (
+          <>
+            <FactCheckResultView
+              result={m.fact_check_result}
+              busy={busy === "facts"}
+              disabled={!!busy}
+              onRecheck={() => void checkFacts(true)}
+            />
+            {formattedActionErr && <p className="deck-error">{formattedActionErr}</p>}
+          </>
+        ) : null;
 
       case "explain":
         return (

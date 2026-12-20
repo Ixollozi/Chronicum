@@ -92,6 +92,13 @@ async def lifespan(_app: FastAPI):
         claude_task = start_claude_sync()
     except Exception as e:  # noqa: BLE001 — optional device feature
         log.warning("claude_sync_start_failed", error=str(e)[:300])
+    scan_task = None
+    try:
+        from app.services.contradictions import start_contradiction_scan_task
+
+        scan_task = start_contradiction_scan_task(current)
+    except Exception as e:  # noqa: BLE001 — optional background job
+        log.warning("contradiction_scan_start_failed", error=str(e)[:300])
     manager = getattr(_mcp_server, "session_manager", None) if _mcp_server is not None else None
     try:
         if manager is not None:
@@ -101,11 +108,11 @@ async def lifespan(_app: FastAPI):
             yield
     finally:
         try:
-            for task in (sync_task, backup_task, claude_task):
+            for task in (sync_task, backup_task, claude_task, scan_task):
                 if task is not None:
                     task.cancel()
             await asyncio.gather(
-                *(t for t in (sync_task, backup_task, claude_task) if t is not None),
+                *(t for t in (sync_task, backup_task, claude_task, scan_task) if t is not None),
                 return_exceptions=True,
             )
         finally:

@@ -21,6 +21,9 @@ class MaterialListItem(BaseModel):
     processing_stage: str | None
     trust_level: str | None = None
     analysis_confidence: float | None = None
+    # unchecked | no_conflicts_found | verified | partly_verified | conflict | self_conflict | disputed
+    fact_check: str | None = None
+    fact_check_note: str | None = None
     created_at: datetime | None
 
     model_config = {"from_attributes": True}
@@ -51,6 +54,9 @@ class MaterialDetail(MaterialListItem):
     ai_opinion: str | None = None
     ai_opinion_sources: list[Any] = Field(default_factory=list)
     ai_opinion_at: datetime | None = None
+    claims: list[str] = []
+    contradictions: list[dict] = []
+    fact_check_result: dict | None = None
     key_moments: list[Any] = Field(default_factory=list)
 
 

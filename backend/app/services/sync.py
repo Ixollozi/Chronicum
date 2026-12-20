@@ -691,6 +691,10 @@ async def apply_materials(
             # Partial payloads must not null out local card fields.
             if val is None and local is not None and getattr(target, field, None) is not None:
                 continue
+            if field == "summary" and local is not None and val != target.summary:
+                # Claims are local-only; a new text from another device makes them wrong.
+                target.claims = []
+                target.self_conflict = None
             setattr(target, field, val)
         target.created_at = _parse_dt(raw.get("created_at")) or target.created_at or datetime.now(timezone.utc)
         target.updated_at = incoming_updated or datetime.now(timezone.utc)

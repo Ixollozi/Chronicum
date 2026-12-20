@@ -1,5 +1,6 @@
 "use client";
 
+import { FactWarnMark } from "@/components/FactCheck";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
@@ -342,6 +343,7 @@ export default function HomePage() {
                   >
                     <span className="min-w-0">
                       <span className="block text-[var(--accent)] group-hover:underline">
+                        <FactWarnMark status={s.fact_check} note={s.fact_check_note} />
                         {s.title || "Без названия"}
                       </span>
                       <span className="mt-0.5 block text-sm text-[var(--muted)] line-clamp-2">{s.summary}</span>

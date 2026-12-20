@@ -114,6 +114,8 @@ class KnowledgeCard(BaseModel):
     usefulness_signals: UsefulnessSignals
     usefulness_score: int = Field(default=5, ge=1, le=10)
     usefulness_reason: str = Field(..., min_length=1)
+    claims: list[str] = Field(default_factory=list, description="3-7 short factual claims from this text")
+    self_conflict: str = Field(default="", description="Where the text contradicts itself, or empty")
 
     @field_validator("category", mode="before")
     @classmethod

@@ -85,6 +85,10 @@ async def delete_material(session: AsyncSession, material_id: str) -> bool:
     if not m:
         return False
     owner_id = m.user_id
+    # Before the deletes below: its SELECT would flush them half-way
+    from app.services.contradictions import forget_material
+
+    await forget_material(session, material_id)
     cleanup_material_files(m)
     # Explicitly clear association rows (cascade should handle, but SQLite be safe)
     for link in list(m.tags or []):

@@ -116,6 +116,9 @@ def _category_name(m: Material) -> str | None:
 
 
 def to_list_item(m: Material) -> MaterialListItem:
+    from app.services.contradictions import fact_check_status
+
+    fc_status, fc_note = fact_check_status(m)
     return MaterialListItem(
         id=m.id,
         title=m.title,
@@ -131,6 +134,8 @@ def to_list_item(m: Material) -> MaterialListItem:
         processing_stage=m.processing_stage,
         trust_level=getattr(m, "trust_level", None),
         analysis_confidence=getattr(m, "analysis_confidence", None),
+        fact_check=fc_status,
+        fact_check_note=fc_note,
         created_at=m.created_at,
     )
 
@@ -143,6 +148,8 @@ def to_detail(
     raw_text_length: int | None = None,
 ) -> MaterialDetail:
     from app.services.audio_media import material_has_audio
+    from app.services.contradictions import active_contradictions
+    from app.services.fact_check import current_result
     from app.services.resources import coerce_link_items
 
     base = to_list_item(m)
@@ -178,6 +185,11 @@ def to_detail(
         ai_opinion=getattr(m, "ai_opinion", None),
         ai_opinion_sources=getattr(m, "ai_opinion_sources", None) or [],
         ai_opinion_at=getattr(m, "ai_opinion_at", None),
+        claims=m.claims or [],
+        contradictions=[
+            {k: c.get(k) for k in ("with", "with_title", "claim", "checked_at")} for c in active_contradictions(m)
+        ],
+        fact_check_result=current_result(m),
         key_moments=getattr(m, "key_moments", None) or [],
     )
 
@@ -1623,6 +1635,24 @@ async def material_opinion(
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
     except Exception as e:
+        raise HTTPException(400, str(e)) from e
+    return to_detail(m)
+
+
+@router.post("/materials/{material_id}/fact-check", response_model=MaterialDetail)
+async def material_fact_check(
+    material_id: str,
+    force: bool = False,
+    session: AsyncSession = Depends(get_session),
+    auth: AuthContext = Depends(require_auth),
+):
+    """Check the card's facts with Gemini; a saved result is returned unless `force`."""
+    from app.services.fact_check import check_facts
+
+    m = await _load_material(session, material_id, auth)
+    try:
+        m = await check_facts(session, m, force=force)
+    except ValueError as e:
         raise HTTPException(400, str(e)) from e
     return to_detail(m)
 

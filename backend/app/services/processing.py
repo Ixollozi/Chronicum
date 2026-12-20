@@ -1093,6 +1093,8 @@ async def _apply_card(session: AsyncSession, material: Material, card, cat_map, 
     ]
     material.usefulness_score = card_score if "score" not in locked else material.usefulness_score
     material.usefulness_reason = card.usefulness_reason
+    material.claims = [str(c).strip() for c in (getattr(card, "claims", None) or []) if str(c).strip()][:7]
+    material.self_conflict = (getattr(card, "self_conflict", "") or "").strip() or None
     material.usefulness_updated_at = datetime.now(timezone.utc)
 
     if "category" in locked:

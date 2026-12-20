@@ -23,6 +23,11 @@ MATERIAL_EXTRA_COLUMNS: dict[str, str] = {
     "locked_fields": "JSON",
     "media_state": "VARCHAR(20)",
     "media_purged_at": "DATETIME",
+    "claims": "JSON",
+    "self_conflict": "TEXT",
+    "contradictions": "JSON",
+    "contradiction_scan": "JSON",
+    "fact_check_result": "JSON",
 }
 
 SEARCH_FEEDBACK_EXTRA_COLUMNS: dict[str, str] = {

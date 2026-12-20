@@ -21,6 +21,8 @@ SUMMARY_FIELDS = (
     "processing_stage",
     "trust_level",
     "analysis_confidence",
+    "fact_check",
+    "fact_check_note",
     "created_at",
 )
 
@@ -47,6 +49,8 @@ TEACH_FIELDS = (
     "title",
     "trust_level",
     "analysis_confidence",
+    "fact_check",
+    "fact_check_note",
     "summary",
     "main_idea",
     "digest",
@@ -84,6 +88,8 @@ def list_card(item: dict[str, Any]) -> dict[str, Any]:
         "created_at": item.get("created_at"),
         "summary": clip(item.get("summary") or item.get("main_idea")),
         "trust_level": item.get("trust_level"),
+        "fact_check": item.get("fact_check"),
+        "fact_check_note": item.get("fact_check_note"),
     }
 
 

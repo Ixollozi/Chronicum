@@ -1,5 +1,6 @@
 "use client";
 
+import { FactWarnMark } from "@/components/FactCheck";
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArchivePreview } from "@/components/ArchivePreview";
@@ -719,6 +720,7 @@ export default function ArchivePage() {
                   className="mt-2 line-clamp-2 text-[1.25rem] leading-snug tracking-[-0.02em]"
                   style={{ fontFamily: "var(--font-display)" }}
                 >
+                  <FactWarnMark status={activeItem.fact_check} note={activeItem.fact_check_note} />
                   {activeItem.title || "Без названия"}
                 </h2>
                 <p className="mt-1.5 text-sm text-[var(--muted)]">

@@ -1,5 +1,6 @@
 "use client";
 
+import { FactWarnMark } from "@/components/FactCheck";
 import Link from "next/link";
 import { useEffect, useState } from "react";
 import {
@@ -130,6 +131,10 @@ export function ArchivePreview({
           key={item.id + "-title"}
           style={{ fontFamily: "var(--font-display)" }}
         >
+          <FactWarnMark
+            status={detail?.fact_check ?? item.fact_check}
+            note={detail?.fact_check_note ?? item.fact_check_note}
+          />
           {item.title || "Без названия"}
         </h2>
 

@@ -1,4 +1,5 @@
 import { useRouter } from "next/navigation";
+import { FactWarnMark } from "@/components/FactCheck";
 import type { MaterialListItem } from "@/lib/api";
 
 export const STATUS_LABEL: Record<string, string> = {
@@ -149,6 +150,7 @@ export function MaterialRow({
             }`}
             style={{ fontFamily: "var(--font-display)" }}
           >
+            <FactWarnMark status={item.fact_check} note={item.fact_check_note} />
             {item.title || "Без названия"}
           </h2>
           <span

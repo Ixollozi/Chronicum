@@ -48,6 +48,8 @@ class Settings(BaseSettings):
     atlas_scene_detect: bool = True
     atlas_scene_threshold: float = 0.28
     ocr_concurrency: int = 3
+    # CPU threads per RapidOCR call. Unlimited threads x ocr_concurrency oversubscribe the CPU.
+    ocr_threads: int = 4
     embedding_provider: str = "auto"  # auto | google | local | off
     google_embedding_model: str = "gemini-embedding-001"
     google_embedding_dim: int = 768
@@ -56,6 +58,19 @@ class Settings(BaseSettings):
     semantic_min_sim_google: float = 0.65
     # Calibrated: unrelated local-hash cards sit at 0.25–0.27; relevant ones start at ~0.28.
     semantic_min_sim_local: float = 0.28
+    # Cards closer than this (embedding cosine) are checked for contradictions
+    contradiction_min_sim: float = 0.80
+    # Same, for cards compared by words (no shared semantic model)
+    contradiction_min_lexical: float = 0.30
+    # Background comparison of old cards. None = on for a local PC, off on the production server
+    contradiction_scan_enabled: bool | None = None
+    contradiction_scan_pause_sec: int = 45
+    contradiction_scan_idle_sec: int = 900
+    contradiction_scan_daily_calls: int = 30
+    # Groq limits are per model; card processing uses groq_llm_model, these use another one
+    contradiction_groq_model: str = "openai/gpt-oss-20b"
+    # Must support Groq's built-in browser_search
+    fact_check_groq_model: str = "openai/gpt-oss-20b"
     groq_vision_model: str = "meta-llama/llama-4-maverick-17b-128e-instruct"
     google_ai_api_key: str = ""
     google_ai_model: str = "gemini-flash-lite-latest"
