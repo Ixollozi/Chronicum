@@ -522,6 +522,8 @@ async def test_stale_incoming_skipped(tmp_path: Path):
 async def test_admin_sync_never_wipes_user_id(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Admin/auto-sync must preserve ownership — null user_id hides cards in Google UI."""
     monkeypatch.setenv("CHRONICUM_DEFAULT_OWNER_USER_ID", "owner-default")
+    # The developer's PC may be signed in to the server: do not read that session file.
+    monkeypatch.setattr("app.services.sync.load_remote_session", lambda: None)
     from app.config import get_settings
 
     get_settings.cache_clear()

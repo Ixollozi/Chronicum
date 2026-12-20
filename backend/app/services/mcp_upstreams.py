@@ -274,30 +274,33 @@ def register_upstream_tools(mcp: Any) -> None:
     except ImportError:  # pragma: no cover
         read_only = open_world = None
 
+    # mcp 2.3+ shows the model only ToolError texts; others become "Error executing tool"
+    from mcp.server.mcpserver.exceptions import ToolError
+
     @mcp.tool(annotations=read_only)
     async def external_tools(server: str = "") -> Any:
         """Other MCP servers reachable through Chronicum (docs, design refs, UI kits…), keys stay on the server.
         No server: list servers. With server: its tools and their input schemas. Then use call_external."""
         if not await _caller_may_use():
-            raise RuntimeError("External MCP servers are available to the Chronicum owner only")
+            raise ToolError("External MCP servers are available to the Chronicum owner only")
         if not server.strip():
             return {"servers": _servers_overview()}
         try:
             up = get_upstream(server)
             return {"server": up.name, "tools": await list_tools(up)}
         except UpstreamError as exc:
-            raise RuntimeError(str(exc)) from exc
+            raise ToolError(str(exc)) from exc
 
     @mcp.tool(annotations=open_world)
     async def call_external(server: str, tool: str, arguments: dict[str, Any] | None = None) -> Any:
         """Run one tool of an external MCP server (see external_tools for names and argument schemas)."""
         if not await _caller_may_use():
-            raise RuntimeError("External MCP servers are available to the Chronicum owner only")
+            raise ToolError("External MCP servers are available to the Chronicum owner only")
         try:
             up = get_upstream(server)
             result = await call_tool(up, tool.strip(), arguments)
         except UpstreamError as exc:
             log.info("mcp_upstream_call_failed", server=server[:40], tool=tool[:80], error=str(exc)[:200])
-            raise RuntimeError(str(exc)) from exc
+            raise ToolError(str(exc)) from exc
         log.info("mcp_upstream_call", server=up.name, tool=tool[:80])
         return result

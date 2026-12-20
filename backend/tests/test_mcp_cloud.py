@@ -356,6 +356,7 @@ def test_upstream_config_expands_server_env_and_flags_missing_keys(monkeypatch):
 @pytest.mark.asyncio
 async def test_upstream_tools_are_listed_and_called_through_the_proxy(monkeypatch):
     from mcp.server import MCPServer
+    from mcp.server.mcpserver.exceptions import ToolError
 
     upstream = MCPServer("fake-docs")
 
@@ -366,7 +367,7 @@ async def test_upstream_tools_are_listed_and_called_through_the_proxy(monkeypatc
 
     @upstream.tool()
     def boom() -> str:
-        raise ValueError("upstream exploded")
+        raise ToolError("upstream exploded")
 
     monkeypatch.setattr(mcp_upstreams, "_client_target", lambda up: upstream)
     mcp_upstreams.reset_cache()

@@ -24,6 +24,9 @@ INSTRUCTIONS = (
     "full only when you need raw_text. "
     "TRUST: teach or explain only when trust_level is mcp_safe. "
     "If trust_level is review or weak, warn the user and do not invent missing links/tools. "
+    "FACTS: before you rely on a card's facts, read fact_check and fact_check_note. Only verified means the facts "
+    "were confirmed by web search (on the date in the note). For conflict, self_conflict, disputed, partly_verified, "
+    "unchecked or no_conflicts_found check the facts with the user or a source and say so. "
     "Put notes into the base with add_note or add_url; skills and rules go through save_skill. "
     "For people/correspondence use list_clients, resolve_client, create_client, update_client, "
     "append_client_message, refresh_client_summary, get_client_context "
@@ -58,8 +61,13 @@ def _error_message(exc: Exception) -> str:
 
 
 def _fail(exc: Exception) -> NoReturn:
-    """Raise so MCP reports a tool error (isError=true) instead of a successful text payload."""
-    raise RuntimeError(_error_message(exc)) from exc
+    """Raise so MCP reports a tool error (isError=true) instead of a successful text payload.
+
+    ToolError, not RuntimeError: mcp 2.3+ hides the text of any other exception from the model.
+    """
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    raise ToolError(_error_message(exc)) from exc
 
 
 def create_mcp():

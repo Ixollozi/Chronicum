@@ -34,13 +34,34 @@ def test_instructions_defer_to_local_rules_and_forbid_guessing():
 
 
 def test_tool_errors_are_raised_not_returned_as_payload():
+    from mcp.server.mcpserver.exceptions import ToolError
+
     from chronicum_mcp.client import ChronicumApiError
     from chronicum_mcp.tools import _error_message, _fail
 
     exc = ChronicumApiError(404, "not found")
     assert _error_message(exc) == "Chronicum API 404: not found"
-    with pytest.raises(RuntimeError, match="Chronicum API 404: not found"):
+    with pytest.raises(ToolError, match="Chronicum API 404: not found"):
         _fail(exc)
+
+
+@pytest.mark.asyncio
+async def test_model_sees_why_a_tool_failed():
+    from mcp import Client
+    from mcp.server import MCPServer
+
+    from chronicum_mcp.client import ChronicumApiError
+    from chronicum_mcp.tools import _fail
+
+    server = MCPServer("t")
+
+    @server.tool()
+    def broken() -> str:
+        _fail(ChronicumApiError(404, "card not found"))
+
+    async with Client(server) as client:
+        res = await client.call_tool("broken", {})
+    assert res.is_error and "card not found" in res.content[0].text
 
 
 @pytest.mark.asyncio
