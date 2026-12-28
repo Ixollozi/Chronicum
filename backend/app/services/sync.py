@@ -11,15 +11,17 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 import httpx
-from sqlalchemy import or_, select
+from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
+from sqlalchemy.orm.attributes import flag_modified
 
 from app.api.deps import AuthContext, scope_user_id
 from app.config import get_settings, resolve_storage_root
@@ -37,6 +39,7 @@ from app.models import (
 )
 from app.services.ownership import owner_filter, resolve_stamp_user_id
 from app.services.storage import ensure_storage
+from app.services.sync_plan import build_plan, file_transfers, manifest_digest
 from app.services.sync_tombstones import record_tombstone
 
 log = get_logger(__name__)
@@ -238,9 +241,13 @@ def device_id() -> str:
 
 
 def _has_file(material: Material) -> bool:
-    if not material.file_path:
+    return _path_has_file(material.file_path)
+
+
+def _path_has_file(file_path: str | None) -> bool:
+    if not file_path:
         return False
-    p = Path(material.file_path)
+    p = Path(file_path)
     if not p.is_absolute():
         p = resolve_storage_root() / p
     try:
@@ -634,6 +641,7 @@ async def apply_materials(
     materials: list[dict[str, Any]],
     *,
     prefer_incoming_on_tie: bool = True,
+    peer_ids: set[str] | None = None,
 ) -> dict[str, int]:
     applied = skipped = 0
     owner = scope_user_id(auth)
@@ -664,7 +672,8 @@ async def apply_materials(
                     by_hash = await find_duplicate(session, ch, user_id=dup_uid, scope_user=True)
                 else:
                     by_hash = await find_duplicate(session, ch, user_id=None, scope_user=False)
-                if by_hash is not None:
+                # The peer holds both ids → they are two real cards, keep both here too.
+                if by_hash is not None and by_hash.id not in (peer_ids or set()):
                     local = by_hash
         if local is not None:
             if not auth.is_admin and local.user_id not in (None, owner) and local.user_id != owner:
@@ -698,6 +707,8 @@ async def apply_materials(
             setattr(target, field, val)
         target.created_at = _parse_dt(raw.get("created_at")) or target.created_at or datetime.now(timezone.utc)
         target.updated_at = incoming_updated or datetime.now(timezone.utc)
+        # Same value is "no change" to the ORM and onupdate would stamp now() instead.
+        flag_modified(target, "updated_at")
         if "ai_opinion_at" in raw:
             target.ai_opinion_at = _parse_dt(raw.get("ai_opinion_at"))
         if "usefulness_updated_at" in raw:
@@ -759,6 +770,7 @@ async def apply_clients(
         target.summary_up_to_message_id = raw.get("summary_up_to_message_id")
         target.created_at = _parse_dt(raw.get("created_at")) or target.created_at or datetime.now(timezone.utc)
         target.updated_at = incoming_updated or datetime.now(timezone.utc)
+        flag_modified(target, "updated_at")
         existing_uid = getattr(local, "user_id", None) if local is not None else getattr(target, "user_id", None)
         incoming_uid = str(raw.get("user_id") or "").strip() or None
         target.user_id = resolve_stamp_user_id(auth, existing=existing_uid, incoming=incoming_uid)
@@ -795,11 +807,16 @@ async def apply_remote_batch(
     *,
     prefer_incoming_on_tie: bool = True,
     commit: bool = True,
+    peer_ids: set[str] | None = None,
 ) -> dict[str, Any]:
     # Resolve same-id material/client vs tombstone conflicts by timestamp first.
     resolved = _resolve_batch_entity_conflicts(batch)
     mats = await apply_materials(
-        session, auth, resolved.get("materials") or [], prefer_incoming_on_tie=prefer_incoming_on_tie
+        session,
+        auth,
+        resolved.get("materials") or [],
+        prefer_incoming_on_tie=prefer_incoming_on_tie,
+        peer_ids=peer_ids,
     )
     clients = await apply_clients(
         session, auth, resolved.get("clients") or [], prefer_incoming_on_tie=prefer_incoming_on_tie
@@ -953,12 +970,17 @@ async def write_material_bytes(
     ensure_material_access(m, auth)
     suffix = Path(filename or "bin").suffix or ".bin"
     path = save_bytes(data, suffix)
-    m.file_path = path
-    digest = hashlib.sha256(data).hexdigest()
-    if not m.content_hash:
-        m.content_hash = digest
-    m.updated_at = datetime.now(timezone.utc)
-    await session.flush()
+    # Receiving a file is not an edit: a new date here would beat real edits on other devices.
+    await session.execute(
+        update(Material)
+        .where(Material.id == material_id)
+        .values(
+            file_path=path,
+            content_hash=m.content_hash or hashlib.sha256(data).hexdigest(),
+            updated_at=Material.updated_at,
+        )
+        .execution_options(synchronize_session=False)
+    )
     await session.refresh(m)
     return m
 
@@ -1048,8 +1070,260 @@ async def _sync_missing_files(
     return {"downloaded": downloaded, "uploaded": uploaded}
 
 
+_CHUNK = 50
+_FILES_PER_RUN = 5
+_RETRY_AFTER_SEC = 3600.0
+_retry_at: dict[tuple[str, ...], float] = {}
+# Manifests (remote digest, local digest, time) after a run that left nothing to do.
+_clean_state: tuple[str, str, str, float] | None = None
+
+
+async def build_manifest(session: AsyncSession, auth: AuthContext) -> dict[str, Any]:
+    """Ids and dates of everything this node has — small and cheap, no card bodies."""
+    mat_q = select(
+        Material.id, Material.updated_at, Material.processing_status, Material.file_path, Material.media_purged_at
+    ).order_by(Material.id)
+    cli_q = select(Client.id, Client.updated_at).order_by(Client.id)
+    tomb_q = select(SyncTombstone.entity_type, SyncTombstone.entity_id, SyncTombstone.deleted_at).order_by(
+        SyncTombstone.entity_type, SyncTombstone.entity_id
+    )
+    of_m, of_c, of_t = (owner_filter(c.user_id, auth) for c in (Material, Client, SyncTombstone))
+    if of_m is not None:
+        mat_q = mat_q.where(of_m)
+    if of_c is not None:
+        cli_q = cli_q.where(of_c)
+    if of_t is not None:
+        tomb_q = tomb_q.where(or_(of_t, SyncTombstone.user_id.is_(None)))
+    manifest: dict[str, Any] = {
+        "material": [
+            {"id": i, "u": _iso(u), "s": (s or "").lower(), "f": _path_has_file(fp), "p": purged is not None}
+            for i, u, s, fp, purged in (await session.execute(mat_q)).all()
+        ],
+        "client": [{"id": i, "u": _iso(u)} for i, u in (await session.execute(cli_q)).all()],
+        "tombstones": [
+            {"entity_type": t, "entity_id": i, "deleted_at": _iso(d)}
+            for t, i, d in (await session.execute(tomb_q)).all()
+        ],
+    }
+    manifest["digest"] = manifest_digest(manifest)
+    return manifest
+
+
+async def collect_by_ids(
+    session: AsyncSession, auth: AuthContext, *, materials: list[str], clients: list[str]
+) -> dict[str, Any]:
+    mat_q = (
+        select(Material)
+        .options(selectinload(Material.tags).selectinload(MaterialTag.tag), selectinload(Material.category))
+        .where(Material.id.in_(materials))
+        .execution_options(populate_existing=True)
+    )
+    cli_q = (
+        select(Client)
+        .options(selectinload(Client.messages))
+        .where(Client.id.in_(clients))
+        .execution_options(populate_existing=True)
+    )
+    of_m, of_c = owner_filter(Material.user_id, auth), owner_filter(Client.user_id, auth)
+    if of_m is not None:
+        mat_q = mat_q.where(of_m)
+    if of_c is not None:
+        cli_q = cli_q.where(of_c)
+    mats = (await session.execute(mat_q)).scalars().unique().all() if materials else []
+    clis = (await session.execute(cli_q)).scalars().unique().all() if clients else []
+    return {
+        "materials": [serialize_material(m) for m in mats],
+        "clients": [serialize_client(c) for c in clis],
+    }
+
+
+def _due(*key: str) -> bool:
+    return time.monotonic() >= _retry_at.get(key, 0.0)
+
+
+def _postpone(*key: str) -> None:
+    """The other side did not take this version — ask again in an hour, not every minute."""
+    if len(_retry_at) > 5000:
+        _retry_at.clear()
+    _retry_at[key] = time.monotonic() + _RETRY_AFTER_SEC
+
+
+async def _transfer_files(
+    session: AsyncSession,
+    auth: AuthContext,
+    client: httpx.AsyncClient,
+    base: str,
+    headers: dict[str, str],
+    local: dict[str, Any],
+    remote: dict[str, Any],
+) -> dict[str, int]:
+    down, up = file_transfers(local, remote)
+    down = [i for i in down if _due("down", i)]
+    up = [i for i in up if _due("up", i)]
+    stats = {"downloaded": 0, "uploaded": 0, "left": max(0, len(down) - _FILES_PER_RUN) + max(0, len(up) - _FILES_PER_RUN)}
+    max_bytes = int(getattr(get_settings(), "max_request_body_mb", 10) or 10) * 1024 * 1024
+    for mid in down[:_FILES_PER_RUN]:
+        try:
+            resp = await client.get(f"{base}/api/sync/files/{mid}", headers=headers)
+            resp.raise_for_status()
+            name = resp.headers.get("X-Filename") or f"{mid}.bin"
+            await write_material_bytes(session, mid, auth, resp.content, filename=name)
+            await session.commit()
+            stats["downloaded"] += 1
+        except Exception as e:
+            await session.rollback()
+            _postpone("down", mid)
+            log.warning("sync_file_download_failed", material_id=mid, error=_err(e))
+    for mid in up[:_FILES_PER_RUN]:
+        try:
+            data, name = await read_material_bytes(session, mid, auth)
+            if len(data) > max_bytes:
+                _postpone("up", mid)
+                log.warning("sync_file_upload_skipped_too_large", material_id=mid, size=len(data), max_bytes=max_bytes)
+                continue
+            resp = await client.put(
+                f"{base}/api/sync/files/{mid}",
+                headers={**headers, "Content-Type": "application/octet-stream", "X-Filename": name},
+                content=data,
+            )
+            resp.raise_for_status()
+            stats["uploaded"] += 1
+        except Exception as e:
+            _postpone("up", mid)
+            log.warning("sync_file_upload_failed", material_id=mid, error=_err(e))
+    return stats
+
+
+async def _run_manifest_sync(
+    session: AsyncSession, auth: AuthContext, client: httpx.AsyncClient, base: str, headers: dict[str, str]
+) -> dict[str, Any] | None:
+    """Compare full lists and exchange the difference. None = server has no manifest yet."""
+    global _clean_state
+    local = await build_manifest(session, auth)
+    await session.commit()  # no open transaction while waiting for the network
+    clean = _clean_state
+    if clean and (clean[0] != base or time.monotonic() - clean[3] > _RETRY_AFTER_SEC):
+        clean = None
+    params = {"known": clean[1]} if clean and clean[2] == local["digest"] else {}
+    resp = await client.get(f"{base}/api/sync/manifest", headers=headers, params=params)
+    if resp.status_code in {404, 405}:
+        return None
+    _drop_expired_session(resp.status_code)
+    resp.raise_for_status()
+    remote = resp.json()
+
+    empty = {"materials": 0, "clients": 0, "tombstones": 0}
+    out: dict[str, Any] = {
+        "pull": {"pages": 0, **empty},
+        "push": {"pages": 0, **empty},
+        "files": {"downloaded": 0, "uploaded": 0, "left": 0},
+    }
+    if remote.get("unchanged"):
+        return out
+
+    plan = build_plan(local, remote)
+    dates = {
+        (side, kind, r["id"]): str(r.get("u"))
+        for side, man in (("l", local), ("r", remote))
+        for kind in ("material", "client")
+        for r in man.get(kind) or []
+    }
+
+    def pick(direction: str, kind: str, ids: list[str]) -> list[tuple[str, ...]]:
+        keys = [(direction, kind, i, dates.get(("l", kind, i), ""), dates.get(("r", kind, i), "")) for i in ids]
+        return [k for k in keys if _due(*k)]
+
+    remote_ids = {r["id"] for r in remote.get("material") or []}
+    local_ids = {r["id"] for r in local["material"]}
+
+    # Deletes first: they never depend on card bodies.
+    pull_tombs = [t for t in plan.pull_tombstones if _due("pull", t["entity_type"], t["entity_id"], t["deleted_at"])]
+    push_tombs = [t for t in plan.push_tombstones if _due("push", t["entity_type"], t["entity_id"], t["deleted_at"])]
+    if pull_tombs:
+        await apply_remote_batch(session, auth, {"tombstones": pull_tombs})
+        out["pull"]["tombstones"] = len(pull_tombs)
+        for t in pull_tombs:
+            _postpone("pull", t["entity_type"], t["entity_id"], t["deleted_at"])
+
+    async def push(body: dict[str, Any]) -> None:
+        r = await client.post(
+            f"{base}/api/sync/push",
+            headers=headers,
+            json={"device_id": device_id(), "peer_ids": sorted(local_ids), **body},
+        )
+        _drop_expired_session(r.status_code)
+        r.raise_for_status()
+        out["push"]["pages"] += 1
+
+    for i in range(0, len(push_tombs), _CHUNK):
+        await push({"tombstones": push_tombs[i : i + _CHUNK]})
+    out["push"]["tombstones"] = len(push_tombs)
+    for t in push_tombs:
+        _postpone("push", t["entity_type"], t["entity_id"], t["deleted_at"])
+
+    for kind in ("material", "client"):
+        field = f"{kind}s"
+        other = "clients" if kind == "material" else "materials"
+        keys = pick("pull", kind, plan.pull[kind])
+        for i in range(0, len(keys), _CHUNK):
+            chunk = keys[i : i + _CHUNK]
+            r = await client.post(
+                f"{base}/api/sync/fetch", headers=headers, json={field: [k[2] for k in chunk], other: []}
+            )
+            _drop_expired_session(r.status_code)
+            r.raise_for_status()
+            # Commit per chunk: progress survives a dropped connection.
+            await apply_remote_batch(session, auth, r.json(), peer_ids=remote_ids)
+            out["pull"]["pages"] += 1
+            out["pull"][field] += len(chunk)
+            for k in chunk:
+                _postpone(*k)
+        keys = pick("push", kind, plan.push[kind])
+        for i in range(0, len(keys), _CHUNK):
+            chunk = keys[i : i + _CHUNK]
+            ids = {field: [k[2] for k in chunk], other: []}
+            body = await collect_by_ids(session, auth, **ids)
+            await session.commit()
+            await push(body)
+            out["push"][field] += len(chunk)
+            for k in chunk:
+                _postpone(*k)
+
+    # Look again after the exchange: cards that just arrived may need their files.
+    local = await build_manifest(session, auth)
+    await session.commit()
+    if not plan.empty:
+        resp = await client.get(f"{base}/api/sync/manifest", headers=headers)
+        resp.raise_for_status()
+        remote = resp.json()
+    out["files"] = await _transfer_files(session, auth, client, base, headers, local, remote)
+    moved = out["files"]["downloaded"] or out["files"]["uploaded"] or out["files"]["left"]
+    if build_plan(local, remote).empty and not moved:
+        _clean_state = (base, remote["digest"], local["digest"], time.monotonic())
+    else:
+        _clean_state = None
+    return out
+
+
 async def run_sync(session: AsyncSession, auth: AuthContext) -> dict[str, Any]:
-    """Orchestrate pull → apply → push → files against configured remote.
+    """Bring this node and the remote to the same set of cards, clients and deletes."""
+    if not remote_configured():
+        return {"ok": False, "error": "CHRONICUM_SYNC_REMOTE_URL / CHRONICUM_SYNC_TOKEN not set"}
+    base = _remote_base()
+    timeout = httpx.Timeout(90.0, connect=20.0)
+    async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+        result = await _run_manifest_sync(session, auth, client, base, _remote_headers())
+    if result is None:
+        return await _run_cursor_sync(session, auth)
+    peer = await get_peer_state(session, base)
+    peer.last_pull_at = peer.last_push_at = datetime.now(timezone.utc)
+    peer.device_id = device_id()
+    await session.commit()
+    return {"ok": True, "peer_id": base, **result}
+
+
+async def _run_cursor_sync(session: AsyncSession, auth: AuthContext) -> dict[str, Any]:
+    """Fallback for a server that is not updated yet: pull → apply → push → files by cursor.
 
     Incremental on both sides via last_pull_cursor / last_push_cursor. Each call
     processes at most `_MAX_SYNC_PAGES` pages so auto-sync stays snappy.
@@ -1164,8 +1438,17 @@ async def run_sync(session: AsyncSession, auth: AuthContext) -> dict[str, Any]:
     }
 
 
+_last_error: str | None = None
+
+
+def _err(exc: Exception) -> str:
+    """Timeouts have an empty message — keep the type so the log says what happened."""
+    return f"{type(exc).__name__}: {exc}"[:300]
+
+
 async def run_auto_sync_once() -> dict[str, Any] | None:
     """One background sync tick (admin scope). Skips if already running or not configured."""
+    global _last_error
     s = get_settings()
     if not s.chronicum_sync_auto or not remote_configured():
         return None
@@ -1180,6 +1463,7 @@ async def run_auto_sync_once() -> dict[str, Any] | None:
             auth = AuthContext(user_id=default_owner, is_admin=True)
             try:
                 result = await run_sync(session, auth)
+                _last_error = None
                 log.info(
                     "auto_sync_ok",
                     pull=result.get("pull"),
@@ -1188,12 +1472,13 @@ async def run_auto_sync_once() -> dict[str, Any] | None:
                 )
                 return result
             except Exception as exc:
-                log.warning("auto_sync_failed", error=str(exc)[:300])
-                return {"ok": False, "error": str(exc)[:300]}
+                _last_error = _err(exc)
+                log.warning("auto_sync_failed", error=_last_error)
+                return {"ok": False, "error": _last_error}
 
 
 def start_auto_sync_task(settings=None) -> asyncio.Task | None:
-    """Boot catch-up + rare safety-pull. Local writes use mark_local_change debounce."""
+    """Boot catch-up + frequent cheap check. Local writes use mark_local_change debounce."""
     global _auto_sync_task
     cfg = settings or get_settings()
     if not cfg.chronicum_sync_auto or not remote_configured():
@@ -1201,26 +1486,32 @@ def start_auto_sync_task(settings=None) -> asyncio.Task | None:
     if _auto_sync_task is not None and not _auto_sync_task.done():
         return _auto_sync_task
 
-    # Safety pull for prod→local when local is idle (default 15 min).
-    interval = max(300, int(cfg.chronicum_sync_interval_sec or 900))
+    # An unchanged check is one tiny request, so changes from other devices arrive quickly.
+    interval = max(20, int(cfg.chronicum_sync_poll_sec or 60))
 
     async def _loop() -> None:
         # Let startup finish (DB migrate, tray health) before first catch-up.
         await asyncio.sleep(15)
+        failures = 0
         while True:
+            result = None
             try:
-                await run_auto_sync_once()
+                result = await run_auto_sync_once()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                log.warning("auto_sync_loop_error", error=str(exc)[:300])
-            await asyncio.sleep(interval)
+                result = {"ok": False}
+                log.warning("auto_sync_loop_error", error=_err(exc))
+            failed = bool(result) and not result.get("ok") and not result.get("skipped")
+            failures = failures + 1 if failed else 0
+            # Do not hammer a server that is down: 1, 2, 4, 8, then every 15 minutes.
+            await asyncio.sleep(min(900, interval * 2 ** min(failures, 5)))
 
     _auto_sync_task = asyncio.create_task(_loop(), name="chronicum-auto-sync")
     log.info(
         "auto_sync_started",
         mode="hybrid",
-        safety_pull_sec=interval,
+        poll_sec=interval,
         debounce_sec=max(2, min(10, int(cfg.chronicum_sync_debounce_sec or 5))),
         remote=_remote_base(),
     )
@@ -1237,7 +1528,8 @@ async def sync_status(session: AsyncSession) -> dict[str, Any]:
         "configured": remote_configured(),
         "auto": bool(s.chronicum_sync_auto),
         "mode": "hybrid",
-        "interval_sec": int(s.chronicum_sync_interval_sec or 900),
+        "interval_sec": max(20, int(s.chronicum_sync_poll_sec or 60)),
+        "last_error": _last_error,
         "debounce_sec": max(2, min(10, int(s.chronicum_sync_debounce_sec or 5))),
         "dirty": _dirty,
         "busy": sync_busy(),

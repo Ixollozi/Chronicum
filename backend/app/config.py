@@ -155,8 +155,8 @@ class Settings(BaseSettings):
     chronicum_sync_token: str = ""
     chronicum_sync_auto: bool = True
     chronicum_sync_device_id: str = ""
-    # Safety-pull interval when idle (seconds). Local writes use debounce instead.
-    chronicum_sync_interval_sec: int = 900
+    # How often to ask the remote for changes (seconds). Local writes use debounce instead.
+    chronicum_sync_poll_sec: int = 60
     # Debounce after local create/update/delete before running sync (seconds, clamped 2–10).
     chronicum_sync_debounce_sec: int = 5
     # Single-tenant fallback owner for admin/auto-sync creates (never leave orphans).
